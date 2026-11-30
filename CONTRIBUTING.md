@@ -49,7 +49,9 @@ On every pull request (`.github/workflows/`):
 
 - `ci.yml`: fmt, clippy `-D warnings`, tests on Linux/macOS/Windows, the MSRV, cargo-deny, a
   static musl build, a TruffleHog secret scan of the whole history, the release build for all five
-  targets as a dry run, and the installers run against that dry-run release;
+  targets as a dry run, and the installers run against that dry-run release. The macOS jobs are
+  best effort and not required (GitHub Free shares a few macOS runners across the organization),
+  so a queued macOS runner never blocks a merge; the release build itself still requires them;
 - `pr-title.yml`: the title is a Conventional Commit.
 
 Most jobs are reusable workflows from
