@@ -18,10 +18,8 @@ on:
   # Re-run by hand, e.g. right after the repository goes public, to open the first release PR.
   workflow_dispatch:
 
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
-
+# No workflow-level concurrency: a queued run could be cancelled by a later push, and the
+# release-PR merge it carried would never be released (release_always = false).
 permissions: {}
 
 jobs:

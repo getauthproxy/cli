@@ -9,6 +9,10 @@
 #
 # The archive is checked against the release's SHA256SUMS before anything is installed. The
 # install directory is added to the user PATH if it is not there yet.
+#
+# Everything runs in a child scope (`& { ... }`), so `irm | iex` leaves the caller's session
+# preferences (ErrorActionPreference, strict mode, variables) untouched.
+& {
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $ProgressPreference = 'SilentlyContinue'
@@ -71,4 +75,5 @@ try {
     }
 } finally {
     Remove-Item -Recurse -Force -Path $Tmp -ErrorAction SilentlyContinue
+}
 }
