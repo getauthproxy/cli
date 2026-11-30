@@ -15,6 +15,8 @@ name: Release
 on:
   push:
     branches: [main]
+  # Re-run by hand, e.g. right after the repository goes public, to open the first release PR.
+  workflow_dispatch:
 
 concurrency:
   group: release-${{ github.ref }}
