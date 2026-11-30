@@ -65,11 +65,17 @@ tar -xzf "authproxy-$TARGET.tar.gz"
 install "authproxy-$TARGET/authproxy" ~/.local/bin/
 ```
 
-To check that an archive was built by this repository's release workflow:
+To check that an archive was built from this repository by its release workflow:
 
 ```bash
-gh attestation verify "authproxy-$TARGET.tar.gz" --repo getauthproxy/cli
+gh attestation verify "authproxy-$TARGET.tar.gz" --repo getauthproxy/cli \
+  --signer-workflow getauthproxy/.github/.github/workflows/rust-release-publish.yml
 ```
+
+The attestation is signed by the shared, reusable release workflow in
+[getauthproxy/.github](https://github.com/getauthproxy/.github), so `--repo` alone is not enough:
+`--signer-workflow` names that workflow, and `--repo` checks the source repository. Every file in
+`SHA256SUMS` is attested, including the installers.
 
 Each archive also holds `LICENSE`, `NOTICE` and `THIRD-PARTY-LICENSES.txt` (the licenses of the
 crates linked into the binary).
