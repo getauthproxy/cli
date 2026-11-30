@@ -6,9 +6,8 @@ on:
   pull_request:
     types: [opened, edited, reopened, synchronize]
 
-concurrency:
-  group: pr-title-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+# No concurrency group: an edit to the PR body and a push arrive together, and cancelling either
+# run leaves a CANCELLED required check on the PR. The check takes seconds; let every run finish.
 
 permissions: {}
 
