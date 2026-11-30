@@ -58,19 +58,49 @@ pub struct Flag {
 #[derive(Debug, Clone)]
 pub struct Command {
     pub operation_id: String,
+    /// The resource group, one kebab-case token: `sites`, `access-policies`.
     pub group: String,
+    /// The subcommand inside the group, one kebab-case token: `list`, `update-backend`.
     pub action: String,
     /// `"<group> <action>"`, the invocation name.
     pub name: String,
+    /// The pre-0.3 invocation name (`"identity providers-list"`), still accepted as a hidden,
+    /// deprecated alias. Equal to `name` when the naming did not change.
+    pub legacy_name: String,
     pub method: String,
     /// OpenAPI path template, e.g. `/api/{org}/sites/{slug}/backend`.
     pub path_template: String,
     pub summary: String,
-    #[allow(dead_code)]
     pub description: Option<String>,
     /// OAuth scope the operation requires (e.g. `dashboard:write`).
     pub scope: Option<String>,
+    /// The operation's `externalDocs.url`, when it is an https URL.
+    pub docs_url: Option<String>,
     pub flags: Vec<Flag>,
+}
+
+impl Command {
+    /// The longest of `summary` / `description`: the full prose for `<cmd> --help`.
+    /// (The AuthProxy manifest puts the full text in `summary` and a short title in
+    /// `description`; other OpenAPI documents do the opposite, so pick by length.)
+    pub fn long_text(&self) -> &str {
+        match &self.description {
+            Some(d) if d.trim().len() > self.summary.trim().len() => d.trim(),
+            _ => self.summary.trim(),
+        }
+    }
+
+    /// The short title (`"List sites"`), when the operation has one besides its full text.
+    pub fn title(&self) -> Option<&str> {
+        let d = self.description.as_deref()?.trim();
+        let s = self.summary.trim();
+        let short = if d.len() <= s.len() { d } else { s };
+        if short.is_empty() || short == self.long_text() {
+            None
+        } else {
+            Some(short)
+        }
+    }
 }
 
 /// camelCase / snake_case → kebab-case flag name.
@@ -119,7 +149,9 @@ pub fn to_kebab(s: &str) -> String {
     p3.to_ascii_lowercase()
 }
 
-/// `sites_update_backend` → ("sites", "update-backend").
+/// The pre-0.3 split, kept to recognise the deprecated command names:
+/// `sites_update_backend` → ("sites", "update-backend"),
+/// `identity_providers_list` → ("identity", "providers-list").
 pub fn split_operation_id(operation_id: &str) -> (String, String) {
     match operation_id.find('_') {
         None => (operation_id.to_string(), String::new()),
@@ -128,6 +160,85 @@ pub fn split_operation_id(operation_id: &str) -> (String, String) {
             let action = operation_id[idx + 1..].replace('_', "-");
             (group, action)
         }
+    }
+}
+
+/// A token that reads as a plural noun: `sites`, `providers`, `policies`, `docs` (but not
+/// `access` or `address`).
+fn is_plural(token: &str) -> bool {
+    token.len() > 1 && token.ends_with('s') && !token.ends_with("ss")
+}
+
+/// Derive the `(group, action)` of an operation from its operationId, generically (no table):
+///
+/// 1. A singular first token folds into its plural when the manifest has that plural group
+///    (`site_stats` → `sites`, `org_audit_log_list` → `orgs`), so a resource has one group.
+/// 2. The group runs up to the first plural noun, which names the resource:
+///    `identity_providers_list` → `identity-providers` + `list`,
+///    `rate_limit_policies_get` → `rate-limit-policies` + `get`.
+///    The last token is always left for the action.
+/// 3. With no plural noun the group is the first token: `manifest_get` → `manifest` + `get`.
+///
+/// `first_tokens` holds the first `_` token of every operationId in the manifest (for rule 1).
+/// The result depends only on the operation itself and the set of group names, so adding an
+/// unrelated route never renames an existing command.
+pub fn derive_group_action(operation_id: &str, first_tokens: &[&str]) -> (String, String) {
+    let mut tokens: Vec<String> = operation_id
+        .split('_')
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    if tokens.is_empty() {
+        return (operation_id.to_string(), String::new());
+    }
+    if tokens.len() == 1 {
+        return (tokens.remove(0), String::new());
+    }
+    let plural = format!("{}s", tokens[0]);
+    if !is_plural(&tokens[0]) && first_tokens.contains(&plural.as_str()) {
+        tokens[0] = plural;
+    }
+    let last_group_token = tokens[..tokens.len() - 1]
+        .iter()
+        .position(|t| is_plural(t))
+        .unwrap_or(0);
+    (
+        tokens[..=last_group_token].join("-"),
+        tokens[last_group_token + 1..].join("-"),
+    )
+}
+
+/// The group and action when the operation carries an OpenAPI tag: the first tag names the
+/// group (`"Access policies"` → `access-policies`), and the action is the operationId without
+/// that group's prefix. Returns `None` when there is no usable tag.
+fn tagged_group_action(op: &Json, operation_id: &str) -> Option<(String, String)> {
+    let tag = op.get("tags")?.as_array()?.first()?.as_str()?;
+    let group: String = tag
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if group.is_empty() {
+        return None;
+    }
+    let id = operation_id.replace('_', "-");
+    let action = id
+        .strip_prefix(&format!("{group}-"))
+        .unwrap_or(&id)
+        .to_string();
+    Some((group, action))
+}
+
+fn join_name(group: &str, action: &str) -> String {
+    if action.is_empty() {
+        group.to_string()
+    } else {
+        format!("{group} {action}")
     }
 }
 
@@ -240,6 +351,23 @@ pub fn build_commands(doc: &Json) -> Result<Vec<Command>, AppError> {
     };
     let mut commands: Vec<Command> = Vec::new();
 
+    // Every operationId's first `_` token (for the singular → plural group fold).
+    let mut first_tokens: Vec<String> = Vec::new();
+    for (_, path_item) in paths.as_object().unwrap() {
+        for method in ["get", "post", "patch", "put", "delete"] {
+            if let Some(id) = path_item
+                .get(method)
+                .and_then(|op| op.get_str("operationId"))
+            {
+                let first = id.split('_').next().unwrap_or(id).to_string();
+                if !first_tokens.contains(&first) {
+                    first_tokens.push(first);
+                }
+            }
+        }
+    }
+    let first_tokens: Vec<&str> = first_tokens.iter().map(String::as_str).collect();
+
     for (path_template, path_item) in paths.as_object().unwrap() {
         if !path_item.is_object() {
             continue;
@@ -316,27 +444,43 @@ pub fn build_commands(doc: &Json) -> Result<Vec<Command>, AppError> {
                 }
             }
 
-            let (group, action) = split_operation_id(&operation_id);
-            let name = if action.is_empty() {
-                group.clone()
-            } else {
-                format!("{} {}", group, action)
-            };
+            let (group, action) = tagged_group_action(op, &operation_id)
+                .unwrap_or_else(|| derive_group_action(&operation_id, &first_tokens));
+            let (legacy_group, legacy_action) = split_operation_id(&operation_id);
+            let docs_url = op
+                .get("externalDocs")
+                .and_then(|d| d.get_str("url"))
+                .filter(|u| u.starts_with("https://"))
+                .map(str::to_string);
             commands.push(Command {
                 operation_id: operation_id.clone(),
+                name: join_name(&group, &action),
                 group,
                 action,
-                name,
+                legacy_name: join_name(&legacy_group, &legacy_action),
                 method: method.to_ascii_uppercase(),
                 path_template: path_template.clone(),
                 summary: op.get_str("summary").unwrap_or(&operation_id).to_string(),
                 description: op.get_str("description").map(|s| s.to_string()),
                 scope: scope_of(op),
+                docs_url,
                 flags,
             });
         }
     }
 
+    commands.sort_by(|a, b| a.name.cmp(&b.name));
+    // Two operations must never share a name: a later duplicate keeps its pre-0.3 name.
+    let mut seen: Vec<String> = Vec::new();
+    for c in commands.iter_mut() {
+        if seen.contains(&c.name) {
+            let (g, a) = split_operation_id(&c.operation_id);
+            c.name = join_name(&g, &a);
+            c.group = g;
+            c.action = a;
+        }
+        seen.push(c.name.clone());
+    }
     commands.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(commands)
 }
@@ -591,6 +735,76 @@ mod tests {
     }
 
     #[test]
+    fn derives_groups_from_operation_ids() {
+        let firsts = [
+            "orgs", "org", "sites", "site", "identity", "access", "mcp", "rate", "service",
+            "account", "docs", "manifest",
+        ];
+        let d = |id: &str| derive_group_action(id, &firsts);
+        let s = |g: &str, a: &str| (g.to_string(), a.to_string());
+        assert_eq!(d("sites_list"), s("sites", "list"));
+        assert_eq!(d("sites_update_backend"), s("sites", "update-backend"));
+        assert_eq!(d("sites_tunnel_keys_list"), s("sites", "tunnel-keys-list"));
+        assert_eq!(d("site_stats"), s("sites", "stats"));
+        assert_eq!(d("site_access_logs"), s("sites", "access-logs"));
+        assert_eq!(d("site_templates_list"), s("sites", "templates-list"));
+        assert_eq!(d("orgs_list"), s("orgs", "list"));
+        assert_eq!(d("org_audit_log_list"), s("orgs", "audit-log-list"));
+        assert_eq!(
+            d("identity_providers_list"),
+            s("identity-providers", "list")
+        );
+        assert_eq!(d("access_policies_get"), s("access-policies", "get"));
+        assert_eq!(d("mcp_servers_create"), s("mcp-servers", "create"));
+        assert_eq!(
+            d("rate_limit_policies_update"),
+            s("rate-limit-policies", "update")
+        );
+        assert_eq!(d("service_accounts_get"), s("service-accounts", "get"));
+        assert_eq!(
+            d("account_email_preferences_get"),
+            s("account-email-preferences", "get")
+        );
+        assert_eq!(d("docs_get"), s("docs", "get"));
+        assert_eq!(d("manifest_get"), s("manifest", "get"));
+        // The last token is always the action, even when it reads as a plural.
+        assert_eq!(d("user_stats"), s("user", "stats"));
+        assert_eq!(d("ping"), s("ping", ""));
+    }
+
+    #[test]
+    fn tags_override_the_derivation() {
+        let op = crate::json::parse(r#"{"tags":["Access policies"]}"#).unwrap();
+        assert_eq!(
+            tagged_group_action(&op, "access_policies_list"),
+            Some(("access-policies".into(), "list".into()))
+        );
+        let op = crate::json::parse(r#"{"tags":["Billing"]}"#).unwrap();
+        assert_eq!(
+            tagged_group_action(&op, "invoices_list"),
+            Some(("billing".into(), "invoices-list".into()))
+        );
+        let op = crate::json::parse(r#"{"tags":[]}"#).unwrap();
+        assert_eq!(tagged_group_action(&op, "x_list"), None);
+    }
+
+    #[test]
+    fn keeps_legacy_names_and_texts() {
+        let cmds = build_commands(&sample_manifest()).unwrap();
+        let logs = by_name(&cmds, "sites access-logs");
+        assert_eq!(logs.legacy_name, "site access-logs");
+        let orgs = by_name(&cmds, "orgs list");
+        assert_eq!(orgs.legacy_name, "orgs list");
+        assert_eq!(orgs.title(), Some("List organizations"));
+        assert_eq!(
+            orgs.long_text(),
+            "List the organizations you are a member of."
+        );
+        // No separate title: the summary is both.
+        assert_eq!(by_name(&cmds, "sites list").title(), None);
+    }
+
+    #[test]
     fn derives_one_command_per_operation() {
         let cmds = build_commands(&sample_manifest()).unwrap();
         let mut names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
@@ -600,7 +814,7 @@ mod tests {
             vec![
                 "manifest get",
                 "orgs list",
-                "site access-logs",
+                "sites access-logs",
                 "sites create",
                 "sites list",
                 "sites update-backend",
@@ -689,7 +903,7 @@ mod tests {
     #[test]
     fn query_params_optional() {
         let cmds = build_commands(&sample_manifest()).unwrap();
-        let logs = by_name(&cmds, "site access-logs");
+        let logs = by_name(&cmds, "sites access-logs");
         let limit = logs.flags.iter().find(|f| f.name == "limit").unwrap();
         assert_eq!(limit.location, Location::Query);
         assert!(!limit.required);
@@ -803,7 +1017,7 @@ mod tests {
         );
 
         let req = build_request(
-            by_name(&cmds, "site access-logs"),
+            by_name(&cmds, "sites access-logs"),
             API,
             &vals(&[
                 ("org", &["acme"]),
