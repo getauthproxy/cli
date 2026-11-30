@@ -1,0 +1,42 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "timezone": "Europe/Paris",
+  "schedule": ["before 7am on monday"],
+  "prHourlyLimit": 0,
+  "prConcurrentLimit": 0,
+  "branchConcurrentLimit": 0,
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["before 7am on monday"]
+  },
+  "packageRules": [
+    {
+      "description": "One weekly PR for every non-major Cargo update.",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "matchCurrentVersion": "!/^0\\./",
+      "groupName": "non-major dependencies"
+    },
+    {
+      "description": "The TLS stack moves together.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["rustls", "webpki-roots"],
+      "groupName": "TLS stack"
+    },
+    {
+      "description": "One PR for GitHub Actions updates (pinned to digests).",
+      "matchManagers": ["github-actions"],
+      "groupName": "GitHub Actions"
+    }
+  ],
+  "customManagers": [
+    {
+      "description": "The TruffleHog image the CI secret scan runs.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/"],
+      "matchStrings": ["(?<depName>ghcr\\.io/trufflesecurity/trufflehog):(?<currentValue>[0-9][^\\s]*)"],
+      "datasourceTemplate": "docker"
+    }
+  ]
+}

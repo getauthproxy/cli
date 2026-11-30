@@ -1,0 +1,33 @@
+//! `authproxy` CLI binary entry.
+
+use authproxy::cli::{run, Deps};
+use authproxy::clock_now_ms;
+use authproxy::httpcore::HttpRequest;
+use authproxy::tls;
+use std::io::Write;
+
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+
+    let out = |s: &str| {
+        let mut o = std::io::stdout().lock();
+        let _ = writeln!(o, "{s}");
+    };
+    let err = |s: &str| {
+        let mut e = std::io::stderr().lock();
+        let _ = writeln!(e, "{s}");
+    };
+    let sleep = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
+    let now = clock_now_ms;
+    let transport = |req: &HttpRequest| tls::transport(req);
+
+    let deps = Deps {
+        transport: &transport,
+        out: &out,
+        err: &err,
+        sleep: &sleep,
+        now_ms: &now,
+    };
+
+    std::process::exit(run(&argv, &deps));
+}

@@ -1,0 +1,3 @@
+# The image only needs the staged binaries (see Dockerfile).
+*
+!dist/linux/

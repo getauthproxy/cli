@@ -1,0 +1,52 @@
+[package]
+name = "authproxy"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Thin, manifest-driven CLI for the AuthProxy control plane. Commands are generated at runtime from the deployed OpenAPI manifest, so they never drift from the API."
+license = "Apache-2.0"
+repository = "https://github.com/getauthproxy/cli"
+homepage = "https://authproxy.app"
+documentation = "https://authproxy.app/docs"
+readme = "README.md"
+keywords = ["authproxy", "cli", "oauth", "mcp"]
+categories = ["command-line-utilities"]
+# Not on crates.io yet: install from the GitHub releases, the container image, or `cargo install --git`.
+publish = false
+
+# Everything is hand-written on the standard library
+# EXCEPT TLS: std has no TLS, so networking uses a pure-Rust TLS stack (rustls +
+# ring) with CA roots embedded in the binary (webpki-roots). No `curl`, no system
+# OpenSSL, no system trust store — so a fully static musl build depends on no
+# system packages at all. The HTTP/1.1 client itself is hand-written over the TLS
+# stream (see src/tls.rs); JSON, arg parsing, OAuth, output and the on-disk token
+# store are all std-only.
+[dependencies]
+# Pure-Rust TLS with the `ring` crypto backend (musl-static-friendly; no C/CMake
+# toolchain beyond a C compiler for ring). aws-lc-rs default is disabled on purpose.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Mozilla's CA root set, compiled into the binary — no system trust store needed.
+webpki-roots = "0.26"
+
+# Our own code forbids `unsafe` (the TLS crates use it internally; that's theirs).
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+# Cosmetic doc-comment indentation in the aligned module-doc tables.
+doc_overindented_list_items = "allow"
+
+[lib]
+name = "authproxy"
+path = "src/lib.rs"
+
+[[bin]]
+name = "authproxy"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
