@@ -1,0 +1,189 @@
+//! `authproxy tunnel …`: a shortcut to the separate AuthProxy connector.
+//!
+//! Tunnels are run by `authproxy-connector`, a separate program with its own releases and
+//! container image. This CLI stays a control-plane client: `authproxy tunnel <args…>` only finds
+//! `authproxy-connector` on `PATH` and hands it the arguments unchanged.
+//!
+//! - **Precedence:** `tunnel` as the first argument is handled before anything else (global flags,
+//!   the manifest, the network), so it can never be shadowed by a manifest-generated command. The
+//!   manifest's tunnel operations live under `sites` (`authproxy sites tunnel-get …`).
+//! - **Credentials:** the CLI adds nothing to the connector's arguments or environment. Its own
+//!   cached session is never passed on, and nothing is ever put in `argv`; the connector
+//!   authenticates on its own (for example with `AUTHPROXY_TUNNEL_KEY` in its environment).
+//! - **Lookup:** only absolute `PATH` entries are searched, so an empty entry or `.` can't make
+//!   it run a file from the current directory.
+//! - **Unix:** the CLI `exec`s the connector, which replaces this process (signals and the exit
+//!   status are the connector's own). **Windows:** it runs the connector, waits, and exits with
+//!   its exit code.
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The connector program's name (without `.exe`).
+pub const CONNECTOR_BIN: &str = "authproxy-connector";
+
+/// Exit code when the connector is not installed (the shell's "command not found").
+pub const EXIT_NOT_FOUND: i32 = 127;
+
+/// True when `argv` (without the program name) asks for the tunnel shortcut.
+pub fn is_tunnel_invocation(argv: &[String]) -> bool {
+    argv.first().map(String::as_str) == Some("tunnel")
+}
+
+fn connector_file_name() -> String {
+    if cfg!(windows) {
+        format!("{CONNECTOR_BIN}.exe")
+    } else {
+        CONNECTOR_BIN.to_string()
+    }
+}
+
+/// Find the connector in a `PATH` value. `is_runnable` decides whether a candidate file can be
+/// run (injected so tests don't depend on the real file system). Relative entries are skipped.
+pub fn find_in_path(
+    path_var: Option<&OsStr>,
+    is_runnable: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let name = connector_file_name();
+    std::env::split_paths(path_var?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(&name))
+        .find(|candidate| is_runnable(candidate))
+}
+
+/// A regular file that the current user may execute (Unix), or any regular file (Windows).
+pub fn is_runnable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// What to print when the connector is not on `PATH`.
+pub fn install_help() -> String {
+    [
+        format!("`authproxy tunnel` runs the AuthProxy connector ({CONNECTOR_BIN}), which was not found on your PATH."),
+        String::new(),
+        "Tunnels are run by the connector, a separate program. Install it with one of:".to_string(),
+        "  curl -fsSL https://github.com/getauthproxy/connector/releases/latest/download/install.sh | sh".to_string(),
+        "  docker run -e AUTHPROXY_TUNNEL_KEY ghcr.io/getauthproxy/connector".to_string(),
+        String::new(),
+        "The connector's repository (github.com/getauthproxy/connector) is coming soon. Until it is".to_string(),
+        "public, see https://authproxy.app/docs/local-backends".to_string(),
+        String::new(),
+        format!("Then run `authproxy tunnel …` again, or `{CONNECTOR_BIN} …` directly."),
+    ]
+    .join("\n")
+}
+
+/// Run the tunnel shortcut with the arguments after `tunnel`, and return the exit code to use.
+/// On Unix a successful `exec` never returns.
+pub fn run(args: &[String], err: &dyn Fn(&str)) -> i32 {
+    let path_var = std::env::var_os("PATH");
+    let Some(connector) = find_in_path(path_var.as_deref(), &is_runnable_file) else {
+        err(&install_help());
+        return EXIT_NOT_FOUND;
+    };
+    run_connector(&connector, args, err)
+}
+
+#[cfg(unix)]
+fn run_connector(connector: &Path, args: &[String], err: &dyn Fn(&str)) -> i32 {
+    use std::os::unix::process::CommandExt;
+    // `exec` only returns on failure.
+    let e = Command::new(connector).args(args).exec();
+    err(&format!(
+        "error: could not run {}: {e}",
+        connector.display()
+    ));
+    1
+}
+
+#[cfg(not(unix))]
+fn run_connector(connector: &Path, args: &[String], err: &dyn Fn(&str)) -> i32 {
+    match Command::new(connector).args(args).status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(e) => {
+            err(&format!(
+                "error: could not run {}: {e}",
+                connector.display()
+            ));
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn only_a_leading_tunnel_is_the_shortcut() {
+        assert!(is_tunnel_invocation(&s(&["tunnel"])));
+        assert!(is_tunnel_invocation(&s(&["tunnel", "run", "acme/blog"])));
+        assert!(!is_tunnel_invocation(&s(&[])));
+        assert!(!is_tunnel_invocation(&s(&["sites", "tunnel-get"])));
+        assert!(!is_tunnel_invocation(&s(&["--json", "tunnel"])));
+        assert!(!is_tunnel_invocation(&s(&["tunnels"])));
+    }
+
+    fn abs(dir: &str) -> PathBuf {
+        // An absolute path on every platform.
+        std::env::temp_dir().join(dir)
+    }
+
+    #[test]
+    fn finds_the_first_runnable_match_in_path_order() {
+        let a = abs("ap-a");
+        let b = abs("ap-b");
+        let c = abs("ap-c");
+        let path = std::env::join_paths([&a, &b, &c]).unwrap();
+        let want_b = b.join(connector_file_name());
+        let want_c = c.join(connector_file_name());
+        let found = find_in_path(Some(&path), &|p| p == want_b || p == want_c);
+        assert_eq!(found, Some(want_b));
+    }
+
+    #[test]
+    fn skips_relative_and_empty_entries() {
+        let mut path = OsString::from(".");
+        path.push(if cfg!(windows) { ";" } else { ":" });
+        path.push("relative/bin");
+        // Even if a file "exists" there, a relative entry is never searched.
+        assert_eq!(find_in_path(Some(&path), &|_| true), None);
+        assert_eq!(find_in_path(Some(OsStr::new("")), &|_| true), None);
+        assert_eq!(find_in_path(None, &|_| true), None);
+    }
+
+    #[test]
+    fn not_found_when_nothing_is_runnable() {
+        let path = std::env::join_paths([abs("ap-x")]).unwrap();
+        assert_eq!(find_in_path(Some(&path), &|_| false), None);
+    }
+
+    #[test]
+    fn install_help_names_the_connector_and_both_install_paths() {
+        let h = install_help();
+        assert!(h.contains("authproxy-connector"));
+        assert!(h.contains("ghcr.io/getauthproxy/connector"));
+        assert!(h.contains("install.sh"));
+        assert!(h.contains("coming soon"));
+    }
+}

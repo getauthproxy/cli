@@ -18,6 +18,7 @@ pub mod output;
 pub mod session;
 pub mod store;
 pub mod tls;
+pub mod tunnel;
 pub mod urlenc;
 
 #[cfg(test)]

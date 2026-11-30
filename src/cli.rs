@@ -1,6 +1,7 @@
 //! CLI entry logic.
 //!
-//! `login` / `logout` are the only built-in commands. Everything else is
+//! `login` / `logout` are the only built-in commands (plus the `tunnel` shortcut, handled in
+//! `main` before this runs: see `tunnel.rs`). Everything else is
 //! generated at runtime from the deployed `/api/_manifest`, so the command set
 //! never drifts from the API. Global flags: `--staging`, `--json`, `--verbose`,
 //! `--help`, `--version`.
@@ -469,6 +470,8 @@ fn top_level_help_static() -> String {
         "  login            Sign in via the device grant (opens a browser code flow).".to_string(),
         "  logout           Revoke and clear the cached session.".to_string(),
         "  help             Show this help (lists API commands when logged in).".to_string(),
+        "  tunnel ...       Run the AuthProxy connector (authproxy-connector) with these arguments."
+            .to_string(),
         String::new(),
         "All other commands are generated from the deployed API manifest.".to_string(),
         "Run `authproxy help` while logged in to list them, or `authproxy <command> --help`."
