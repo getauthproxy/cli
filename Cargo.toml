@@ -2,7 +2,7 @@
 name = "authproxy"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.85"
 description = "Thin, manifest-driven CLI for the AuthProxy control plane. Commands are generated at runtime from the deployed OpenAPI manifest, so they never drift from the API."
 license = "Apache-2.0"
 repository = "https://github.com/getauthproxy/cli"
@@ -11,7 +11,7 @@ documentation = "https://authproxy.app/docs"
 readme = "README.md"
 keywords = ["authproxy", "cli", "oauth", "mcp"]
 categories = ["command-line-utilities"]
-# Not on crates.io yet: install from the GitHub releases, the container image, or `cargo install --git`.
+# Not on crates.io: install from the GitHub releases, the installer scripts, or `cargo install --git`.
 publish = false
 
 # Everything is hand-written on the standard library

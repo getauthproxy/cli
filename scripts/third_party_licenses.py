@@ -6,7 +6,7 @@ Usage: python3 scripts/third_party_licenses.py <rust-target-triple> <output-file
 Walks `cargo metadata --filter-platform <target>` from the root package, following only
 normal (runtime) dependencies: build-only crates such as `cc` are not shipped in the binary.
 For each crate it copies the LICENSE*/COPYING*/NOTICE* files from the crate's source.
-The release workflow puts the result in every archive and in the container image.
+The release workflow puts the result in every release archive.
 """
 
 import json

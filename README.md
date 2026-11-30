@@ -1,10 +1,13 @@
 # authproxy CLI
 
-The command-line client for [AuthProxy](https://authproxy.app), the edge authentication proxy
-that adds Google, GitHub, Microsoft or OIDC sign-in in front of any backend without changing its
-code.
+[![CI](https://github.com/getauthproxy/cli/actions/workflows/ci.yml/badge.svg)](https://github.com/getauthproxy/cli/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/getauthproxy/cli/badge)](https://scorecard.dev/viewer/?uri=github.com/getauthproxy/cli)
 
-`authproxy` drives the AuthProxy control plane from a terminal or a script: sites, access
+The command-line client for the [AuthProxy](https://authproxy.app) control plane. AuthProxy is an
+edge authentication proxy: it adds Google, GitHub, Microsoft or OIDC sign-in in front of any
+backend, MCP server or API, without changing the backend's code.
+
+`authproxy` manages your AuthProxy organization from a terminal or a script: sites, access
 policies, identity providers, service accounts, MCP servers, logs and more. It holds **no
 hand-maintained command list**. After you sign in, it fetches the deployed OpenAPI manifest
 (`https://dash.authproxy.app/api/_manifest`) and builds its commands from it at runtime, so a new
@@ -12,78 +15,73 @@ API operation becomes a command without a CLI release.
 
 Product documentation: **<https://authproxy.app/docs>**.
 
+> **Tunnels:** AuthProxy Tunnel, which puts a backend on a laptop, a LAN or a container network
+> behind AuthProxy with no inbound port, uses a separate always-on connector with its own
+> repository and container image (coming soon). This CLI does not run tunnels.
+
 ## Install
 
-### Release binaries
+### Installer script
+
+Linux and macOS:
+
+```bash
+curl -fsSL https://github.com/getauthproxy/cli/releases/latest/download/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://github.com/getauthproxy/cli/releases/latest/download/install.ps1 | iex
+```
+
+Both download the archive for your platform from the latest release, check it against
+`SHA256SUMS`, and install `authproxy` into `~/.local/bin` (Windows:
+`%LOCALAPPDATA%\Programs\authproxy\bin`, added to your user `PATH`). Set `AUTHPROXY_VERSION` to
+pin a version and `AUTHPROXY_INSTALL_DIR` to change the directory. Read the script first if you
+prefer: it is [`install.sh`](install.sh) / [`install.ps1`](install.ps1) in this repository.
+
+### Release archives
 
 Each [release](https://github.com/getauthproxy/cli/releases) has an archive per platform, a
-`SHA256SUMS` file, and a signed build-provenance attestation.
+`SHA256SUMS` file, and a signed build-provenance attestation for every file.
 
 | Platform | Archive |
 |----------|---------|
-| Linux x86_64 (static, musl) | `authproxy-<version>-x86_64-unknown-linux-musl.tar.gz` |
-| Linux arm64 (static, musl) | `authproxy-<version>-aarch64-unknown-linux-musl.tar.gz` |
-| macOS Apple silicon | `authproxy-<version>-aarch64-apple-darwin.tar.gz` |
-| macOS Intel | `authproxy-<version>-x86_64-apple-darwin.tar.gz` |
-| Windows x86_64 | `authproxy-<version>-x86_64-pc-windows-msvc.zip` |
+| Linux x86_64 (static, musl) | `authproxy-x86_64-unknown-linux-musl.tar.gz` |
+| Linux arm64 (static, musl) | `authproxy-aarch64-unknown-linux-musl.tar.gz` |
+| macOS Apple silicon | `authproxy-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `authproxy-x86_64-apple-darwin.tar.gz` |
+| Windows x86_64 | `authproxy-x86_64-pc-windows-msvc.zip` |
 
 ```bash
-VERSION=0.1.0
 TARGET=x86_64-unknown-linux-musl
-curl -fsSLO "https://github.com/getauthproxy/cli/releases/download/v${VERSION}/authproxy-${VERSION}-${TARGET}.tar.gz"
-curl -fsSLO "https://github.com/getauthproxy/cli/releases/download/v${VERSION}/SHA256SUMS"
-sha256sum --check --ignore-missing SHA256SUMS
-tar -xzf "authproxy-${VERSION}-${TARGET}.tar.gz"
-sudo install "authproxy-${VERSION}-${TARGET}/authproxy" /usr/local/bin/
+BASE=https://github.com/getauthproxy/cli/releases/latest/download
+curl -fsSLO "$BASE/authproxy-$TARGET.tar.gz"
+curl -fsSLO "$BASE/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS      # macOS: shasum -a 256 --check --ignore-missing SHA256SUMS
+tar -xzf "authproxy-$TARGET.tar.gz"
+install "authproxy-$TARGET/authproxy" ~/.local/bin/
 ```
-
-On macOS, check with `shasum -a 256 --check --ignore-missing SHA256SUMS`.
 
 To check that an archive was built by this repository's release workflow:
 
 ```bash
-gh attestation verify "authproxy-${VERSION}-${TARGET}.tar.gz" --repo getauthproxy/cli
+gh attestation verify "authproxy-$TARGET.tar.gz" --repo getauthproxy/cli
 ```
 
-### Container image
-
-A multi-arch image (linux/amd64, linux/arm64) is published to
-`ghcr.io/getauthproxy/authproxy` on every release; `latest` follows the newest stable release. It
-is built on `distroless/static` (no shell), runs as a non-root user (uid 65532), and carries
-provenance and SBOM attestations.
-
-```bash
-docker run --rm ghcr.io/getauthproxy/authproxy:latest --version
-```
-
-To keep a signed-in session between runs, mount a named volume at the image user's home
-(`/home/nonroot`, owned by uid 65532, so a new volume gets the same owner):
-
-```bash
-docker volume create authproxy-home
-docker run --rm -it -v authproxy-home:/home/nonroot \
-  ghcr.io/getauthproxy/authproxy:latest login
-docker run --rm -v authproxy-home:/home/nonroot \
-  ghcr.io/getauthproxy/authproxy:latest sites list --org acme
-```
-
-A bind mount must be a directory writable by uid 65532.
-
-To check the image's provenance:
-
-```bash
-gh attestation verify oci://ghcr.io/getauthproxy/authproxy:latest --repo getauthproxy/cli
-```
+Each archive also holds `LICENSE`, `NOTICE` and `THIRD-PARTY-LICENSES.txt` (the licenses of the
+crates linked into the binary).
 
 ### From source
 
-With a Rust toolchain (1.80 or newer):
+With Rust 1.85 or newer:
 
 ```bash
 cargo install --locked --git https://github.com/getauthproxy/cli authproxy
 ```
 
-The CLI is not on crates.io yet.
+The CLI is not on crates.io.
 
 ## Usage
 
@@ -120,15 +118,6 @@ write command with a read-only token) · `4` sign in again.
 The session lives in `~/.config/authproxy/credentials.json` (`$XDG_CONFIG_HOME` is honoured;
 `%APPDATA%\authproxy` on Windows). `AUTHPROXY_CONFIG_DIR` overrides the directory.
 
-## Always-on tunnel connector (coming with the tunnel release)
-
-AuthProxy Tunnel will put a backend on a laptop, a LAN or a container network behind AuthProxy
-with no inbound port, through an outbound connection that this CLI holds open. The `authproxy
-tunnel` command is not in this release yet. When it ships, the container image above becomes the
-way to run an always-on connector, with the tunnel key passed in the `AUTHPROXY_TUNNEL_KEY`
-environment variable (never on the command line), and this section will document the exact
-`docker run` and Compose setup.
-
 ## Security
 
 - The bearer token is only ever sent to the configured AuthProxy origin, in the `Authorization`
@@ -144,7 +133,8 @@ environment variable (never on the command line), and this section will document
 - TLS certificates are validated against Mozilla's root set, embedded in the binary. There is no
   option to turn validation off.
 
-Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
+Report vulnerabilities privately, as described in the
+[security policy](https://github.com/getauthproxy/cli/security/policy).
 
 ### Pointing the CLI at another server
 
@@ -168,9 +158,41 @@ There is no `curl`, no OpenSSL and no system trust store, so the static Linux bi
 no system packages. The crate forbids `unsafe` code; the only `unsafe` is inside the TLS crates.
 See [BENCHMARKS.md](BENCHMARKS.md) for size, speed and memory figures.
 
+## Releases
+
+Releases are fully automatic and driven by [Conventional Commits](https://www.conventionalcommits.org/).
+Nobody tags by hand.
+
+1. Every pull request title is a Conventional Commit (a CI check enforces it), and pull requests are
+   squash-merged, so each commit on `main` is one.
+2. On every push to `main`, [release-plz](https://release-plz.dev) opens or updates a **release
+   pull request**: the next version in `Cargo.toml`, and the new `CHANGELOG.md` section. `feat`,
+   `fix`, `perf` and breaking (`!`) changes open one; `docs`, `chore`, `ci` and the like wait for
+   the next release.
+3. Merging the release pull request tags `vX.Y.Z` and creates a draft GitHub release with the
+   changelog. The same workflow builds the five binaries from the tag, writes `SHA256SUMS`,
+   attests build provenance for every file, attaches them with the installers, and publishes the
+   release.
+
+Every pull request also runs the full release build as a dry run, so a release can't fail on a
+build problem that CI didn't see.
+
+**Why release-plz:** it is made for Rust. It reads versions through Cargo's own metadata, updates
+`Cargo.toml` and `Cargo.lock` in the release PR, writes the changelog with git-cliff, has a
+git-only mode for a crate that is not on crates.io, and can run cargo-semver-checks if we ever
+publish a library. release-please also supports Rust, but it is a general-purpose tool configured
+through its own manifest files, and it adds nothing we need here. The binaries are built by our own job matrix (shared with other
+getauthproxy repositories through reusable workflows in
+[getauthproxy/.github](https://github.com/getauthproxy/.github)) rather than cargo-dist: the
+matrix is about a hundred lines we control, builds static musl binaries without extra tooling, and
+attests and publishes in the same run that release-plz tags. cargo-dist would generate its own
+release workflow, triggered by a tag push, which a tag created with the default `GITHUB_TOKEN`
+does not start.
+
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) and the organization's
+[contribution guide](https://github.com/getauthproxy/.github/blob/main/CONTRIBUTING.md).
 
 ## License
 
