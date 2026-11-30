@@ -1,6 +1,6 @@
 [package]
 name = "authproxy"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Thin, manifest-driven CLI for the AuthProxy control plane. Commands are generated at runtime from the deployed OpenAPI manifest, so they never drift from the API."

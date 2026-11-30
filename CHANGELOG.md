@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/getauthproxy/cli/compare/v0.1.0...v0.2.0) - 2026-11-30
+
+### Added
+
+- add the authproxy tunnel shortcut to the connector ([#4](https://github.com/getauthproxy/cli/pull/4))
+
+### Other
+
+- verify attestations against the reusable release workflow ([#3](https://github.com/getauthproxy/cli/pull/3))
+
 ## [0.1.0](https://github.com/getauthproxy/cli/releases/tag/v0.1.0) - 2026-11-30
 
 ### Added
