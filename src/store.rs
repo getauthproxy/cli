@@ -275,7 +275,12 @@ fn set_env_slot(store: &mut Json, env: &str, value: Option<Json>) {
 
 #[cfg(unix)]
 fn current_uid() -> Option<u32> {
-    // std has no getuid; shell out to `id -u` (best-effort, like the TS guard).
+    // std has no getuid. On Linux, /proc/self is owned by the process's uid, which
+    // also works in images without an `id` binary (distroless). Elsewhere, shell out
+    // to `id -u` (best-effort).
+    if let Ok(m) = fs::metadata("/proc/self") {
+        return Some(m.uid());
+    }
     let out = std::process::Command::new("id").arg("-u").output().ok()?;
     if !out.status.success() {
         return None;

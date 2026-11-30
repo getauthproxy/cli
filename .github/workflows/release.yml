@@ -86,11 +86,14 @@ jobs:
           ls -l dist
 
       - name: Smoke test
-        if: matrix.target != 'x86_64-apple-darwin'
         shell: bash
         run: |
-          exe=authproxy; case "${{ matrix.target }}" in *windows*) exe=authproxy.exe ;; esac
-          "target/${{ matrix.target }}/release/$exe" --version
+          exe=authproxy; run=""
+          case "${{ matrix.target }}" in
+            *windows*) exe=authproxy.exe ;;
+            x86_64-apple-darwin) run="arch -x86_64" ;;  # cross-built on arm64; runs under Rosetta
+          esac
+          $run "target/${{ matrix.target }}/release/$exe" --version
 
       - name: Check the Linux binary is static
         if: contains(matrix.target, 'musl')

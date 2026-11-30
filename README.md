@@ -56,15 +56,18 @@ provenance and SBOM attestations.
 docker run --rm ghcr.io/getauthproxy/authproxy:latest --version
 ```
 
-To keep a signed-in session between runs, mount a volume at the CLI's config directory:
+To keep a signed-in session between runs, mount a named volume at the image user's home
+(`/home/nonroot`, owned by uid 65532, so a new volume gets the same owner):
 
 ```bash
-docker volume create authproxy-config
-docker run --rm -it -v authproxy-config:/home/nonroot/.config/authproxy \
+docker volume create authproxy-home
+docker run --rm -it -v authproxy-home:/home/nonroot \
   ghcr.io/getauthproxy/authproxy:latest login
-docker run --rm -v authproxy-config:/home/nonroot/.config/authproxy \
+docker run --rm -v authproxy-home:/home/nonroot \
   ghcr.io/getauthproxy/authproxy:latest sites list --org acme
 ```
+
+A bind mount must be a directory writable by uid 65532.
 
 To check the image's provenance:
 
