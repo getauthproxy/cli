@@ -239,7 +239,10 @@ Nobody tags by hand.
    release.
 
 Every pull request also runs the full release build as a dry run, so a release can't fail on a
-build problem that CI didn't see.
+build problem that CI didn't see. The macOS legs of that dry run (and the macOS tests) are best
+effort: they run, but they don't block a merge, because GitHub Free shares a few macOS runners
+across the organization. The release itself still builds all five targets, and fails rather than
+publish a release without the macOS binaries.
 
 **Why release-plz:** it is made for Rust. It reads versions through Cargo's own metadata, updates
 `Cargo.toml` and `Cargo.lock` in the release PR, writes the changelog with git-cliff, has a
