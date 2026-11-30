@@ -15,4 +15,5 @@ permissions: {}
 jobs:
   title:
     uses: getauthproxy/.github/.github/workflows/pr-title.yml@2b00c8c69bee8a6c2f1dec88ec673083009e96c7 # v1.0.0
-    permissions: {}
+    permissions:
+      contents: read # the reusable workflow's default; its job itself uses none
