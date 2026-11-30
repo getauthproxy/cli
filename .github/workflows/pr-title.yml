@@ -1,0 +1,18 @@
+# Pull request titles must be Conventional Commits: they become the squash commit on main and
+# drive the version and changelog in the release PR.
+name: PR title
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  title:
+    uses: getauthproxy/.github/.github/workflows/pr-title.yml@2b00c8c69bee8a6c2f1dec88ec673083009e96c7 # v1.0.0
+    permissions: {}

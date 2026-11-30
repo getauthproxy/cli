@@ -1,231 +1,113 @@
-# Release on a `v*` tag: static binaries for five targets, SHA256SUMS, build-provenance attestations,
-# a GitHub release, and a multi-arch image at ghcr.io/getauthproxy/authproxy (with provenance + SBOM).
+# Fully automatic releases with release-plz (https://release-plz.dev), on every push to main:
 #
-# `workflow_dispatch` is a dry run: it builds every binary and the image but publishes and attests
-# nothing.
+# 1. `release-pr` opens or updates the release PR: the next version (from the Conventional Commit
+#    titles since the last tag) in Cargo.toml / Cargo.lock, and the CHANGELOG.md entry.
+# 2. Merging that PR makes `release` tag vX.Y.Z and create a *draft* GitHub release with the
+#    changelog. In the same run, `build` builds the binaries from the tag and `publish` attaches
+#    them with SHA256SUMS and the installers, attests build provenance, and publishes the release.
+#
+# Tags pushed with the default GITHUB_TOKEN don't start other workflows, which is why the build
+# chains off release-plz's outputs here instead of an `on: release` workflow.
+# Both release-plz jobs run only once the repository is public (attestations need it on GitHub
+# Free, and a release PR merged earlier would never be released).
 name: Release
 
 on:
   push:
-    tags: ['v*']
-  workflow_dispatch:
+    branches: [main]
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-permissions:
-  contents: read
-
-env:
-  CARGO_TERM_COLOR: always
-  IMAGE: ghcr.io/getauthproxy/authproxy
-  PUBLISH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+permissions: {}
 
 jobs:
-  build:
-    name: build ${{ matrix.target }}
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04, platform: linux/amd64 }
-          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, platform: linux/arm64 }
-          - { target: x86_64-apple-darwin, os: macos-15 }
-          - { target: aarch64-apple-darwin, os: macos-15 }
-          - { target: x86_64-pc-windows-msvc, os: windows-2025 }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+  release:
+    name: release-plz release
+    if: github.repository_owner == 'getauthproxy' && !github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # push the tag, create the draft release
+      pull-requests: read # recognise the release PR's merge commit
+    outputs:
+      released: ${{ steps.release-plz.outputs.releases_created }}
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
-
-      - name: Check the tag matches Cargo.toml
-        if: env.PUBLISH == 'true'
-        shell: bash
-        run: |
-          want="v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
-          if [ "$GITHUB_REF_NAME" != "$want" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $want"
-            exit 1
-          fi
-
-      - name: Install musl tools
-        if: contains(matrix.target, 'musl')
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
-
       - name: Install Rust
-        shell: bash
-        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
-
-      - name: Build
-        shell: bash
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - id: release-plz
+        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        with:
+          command: release
+          version: 0.4.3
         env:
-          # Windows: link the C runtime statically, so the .exe needs no VC++ redistributable.
-          RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
-        run: cargo build --release --locked --target ${{ matrix.target }}
-
-      - name: Package
-        id: pkg
-        shell: bash
+          GITHUB_TOKEN: ${{ github.token }}
+      - id: tag
+        env:
+          RELEASES: ${{ steps.release-plz.outputs.releases }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          [ "$PUBLISH" = "true" ] || version="0.0.0-dev.${GITHUB_SHA::7}"
-          name="authproxy-${version}-${{ matrix.target }}"
-          mkdir -p "pkg/$name" dist
-          exe=authproxy; case "${{ matrix.target }}" in *windows*) exe=authproxy.exe ;; esac
-          cp "target/${{ matrix.target }}/release/$exe" "pkg/$name/"
-          cp LICENSE NOTICE README.md "pkg/$name/"
-          py=python3; case "${{ matrix.target }}" in *windows*) py=python ;; esac  # python3 is a Store stub on Windows
-          "$py" -I scripts/third_party_licenses.py "${{ matrix.target }}" "pkg/$name/THIRD-PARTY-LICENSES.txt"
-          case "${{ matrix.target }}" in
-            *windows*) (cd pkg && 7z a -tzip "../dist/$name.zip" "$name" >/dev/null) ;;
-            *) tar -C pkg -czf "dist/$name.tar.gz" "$name" ;;
-          esac
-          ls -l dist
+          tag="$(printf '%s' "${RELEASES:-[]}" | jq -r '.[0].tag // empty')"
+          echo "released tag: ${tag:-none}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-      - name: Smoke test
-        shell: bash
-        run: |
-          exe=authproxy; run=""
-          case "${{ matrix.target }}" in
-            *windows*) exe=authproxy.exe ;;
-            x86_64-apple-darwin) run="arch -x86_64" ;;  # cross-built on arm64; runs under Rosetta
-          esac
-          $run "target/${{ matrix.target }}/release/$exe" --version
+  build:
+    needs: release
+    if: needs.release.outputs.released == 'true' && needs.release.outputs.tag != ''
+    uses: getauthproxy/.github/.github/workflows/rust-release-build.yml@2b00c8c69bee8a6c2f1dec88ec673083009e96c7 # v1.0.0
+    with:
+      bin: authproxy
+      ref: ${{ needs.release.outputs.tag }}
+    permissions:
+      contents: read
 
-      - name: Check the Linux binary is static
-        if: contains(matrix.target, 'musl')
-        run: file "target/${{ matrix.target }}/release/authproxy" | tee /dev/stderr | grep -qE 'statically linked|static-pie linked'
-
-      - name: Stage the Linux binary for the image
-        if: matrix.platform != ''
-        run: |
-          mkdir -p "image/${{ matrix.platform }}"
-          cp "target/${{ matrix.target }}/release/authproxy" "image/${{ matrix.platform }}/authproxy"
-          name="$(ls pkg)"
-          cp LICENSE NOTICE "pkg/$name/THIRD-PARTY-LICENSES.txt" "image/${{ matrix.platform }}/"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: dist-${{ matrix.target }}
-          path: dist/*
-          if-no-files-found: error
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.platform != ''
-        with:
-          name: image-${{ matrix.target }}
-          path: image/
-          if-no-files-found: error
-
-  release:
-    name: GitHub release
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+  publish:
+    needs: [release, build]
+    uses: getauthproxy/.github/.github/workflows/rust-release-publish.yml@2b00c8c69bee8a6c2f1dec88ec673083009e96c7 # v1.0.0
+    with:
+      tag: ${{ needs.release.outputs.tag }}
     permissions:
       contents: write
       id-token: write
       attestations: write
       artifact-metadata: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: dist-*
-          path: dist
-          merge-multiple: true
 
-      - name: SHA256SUMS
-        working-directory: dist
-        run: |
-          sha256sum -- * > SHA256SUMS
-          cat SHA256SUMS
-
-      - name: Attest build provenance
-        if: env.PUBLISH == 'true'
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-checksums: dist/SHA256SUMS
-
-      - name: Create the release
-        if: env.PUBLISH == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          prerelease=""
-          case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes $prerelease \
-            --title "$GITHUB_REF_NAME"
-
-  image:
-    name: container image
-    needs: build
+  release-pr:
+    name: release-plz PR
+    if: github.repository_owner == 'getauthproxy' && !github.event.repository.private
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
-      contents: read
-      packages: write
-      id-token: write
-      attestations: write
-      artifact-metadata: write
+      contents: write # push the release branch
+      pull-requests: write # open and update the release PR
+    concurrency:
+      group: release-plz-pr-${{ github.ref }}
+      cancel-in-progress: false
     steps:
+      # Optional: a GitHub App token, so CI runs on the release PR (PRs opened with the default
+      # GITHUB_TOKEN start no workflows). Set the RELEASE_APP_ID variable and RELEASE_APP_KEY secret.
+      - id: app-token
+        if: vars.RELEASE_APP_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
         with:
-          pattern: image-*
-          path: dist
-          merge-multiple: true
-
-      - name: Show the staged binaries
-        run: find dist -type f -exec ls -l {} +
-
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: env.PUBLISH == 'true'
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-
-      - id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ env.IMAGE }}
-          # `latest` follows the newest non-prerelease tag (flavor latest=auto).
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,enable=${{ env.PUBLISH != 'true' }}
-          labels: |
-            org.opencontainers.image.title=authproxy
-            org.opencontainers.image.description=AuthProxy CLI: control plane client and (soon) tunnel connector
-            org.opencontainers.image.licenses=Apache-2.0
-            org.opencontainers.image.url=https://authproxy.app
-            org.opencontainers.image.documentation=https://authproxy.app/docs
-
-      - id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: ${{ env.PUBLISH == 'true' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          annotations: ${{ steps.meta.outputs.annotations }}
-          provenance: mode=max
-          sbom: true
-
-      - name: Attest image provenance
-        if: env.PUBLISH == 'true'
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.build.outputs.digest }}
-          push-to-registry: true
+          command: release-pr
+          version: 0.4.3
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || github.token }}

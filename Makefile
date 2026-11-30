@@ -3,7 +3,7 @@
 
 TARGET ?= x86_64-unknown-linux-musl
 
-.PHONY: build build-static test test-live fmt fmt-check clippy check run clean
+.PHONY: build build-static test test-live fmt fmt-check clippy deny msrv check run clean
 
 ## Native release binary (links only the OS libc).
 build:
@@ -34,7 +34,17 @@ fmt-check:
 clippy:
 	cargo clippy --all-targets --locked -- -D warnings
 
-## What CI runs (except the cross-platform matrix and the secret scan).
+## Licenses, advisories, bans and sources (needs cargo-deny).
+deny:
+	cargo deny --locked check
+
+## Tests on the minimum supported Rust version (rust-version in Cargo.toml).
+MSRV := $(shell sed -n 's/^rust-version = "\(.*\)"$$/\1/p' Cargo.toml)
+msrv:
+	rustup toolchain install $(MSRV) --profile minimal
+	cargo +$(MSRV) test --locked
+
+## The core of what CI runs (CI adds the OS matrix, MSRV, deny, release build and secret scan).
 check: fmt-check clippy test
 
 run:
