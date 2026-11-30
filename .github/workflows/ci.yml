@@ -64,7 +64,7 @@ jobs:
             sh "$RUNNER_TEMP/install.sh"
           "$RUNNER_TEMP/bin/authproxy" --version
           # A tampered archive must be refused.
-          printf 'x' >> dist/authproxy-*.tar.gz
+          for f in dist/authproxy-*.tar.gz; do printf 'x' >> "$f"; done
           if AUTHPROXY_DOWNLOAD_URL=http://127.0.0.1:8765 AUTHPROXY_INSTALL_DIR="$RUNNER_TEMP/bin2" \
             sh "$RUNNER_TEMP/install.sh"; then
             echo "::error::install.sh accepted a tampered archive"; exit 1
