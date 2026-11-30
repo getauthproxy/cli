@@ -96,15 +96,42 @@ The CLI is not on crates.io.
 authproxy login                      # sign in (OAuth device grant, in your browser)
 authproxy sites list --org acme      # read commands
 authproxy sites create --org acme --name Blog --slug blog --backend-url https://blog.internal
+authproxy status                     # who is signed in, where, until when
 authproxy logout                     # revoke and forget the session
 ```
 
-Commands and flags come from the manifest. Discover them with:
+Every API command is `authproxy <group> <command> [flags]`: the group is the resource
+(`sites`, `access-policies`, `identity-providers`, `mcp-servers`, `rate-limit-policies`,
+`service-accounts`, `orgs`, …) and the command is what to do with it (`list`, `get`, `create`,
+`update`, `attach-access-policy`, …). Commands and flags come from the manifest. Help comes in
+three levels:
 
 ```bash
-authproxy help                       # every command (when signed in)
-authproxy sites create --help        # flags for one command
+authproxy help                       # the built-in commands and the resource groups
+authproxy sites help                 # the commands of one group (or: authproxy help sites)
+authproxy sites create --help        # one command: description, flags, an example
 ```
+
+`authproxy help --all` lists every command on one line each, and `authproxy help --json` prints
+every command with its flags as JSON, for scripts and agents. A mistyped name gets a "did you
+mean" suggestion.
+
+#### Signing in
+
+The commands come from the API, so listing them needs a session. Signed out, `authproxy help`
+says so and shows the built-in commands (and the groups from your last session, if any). A
+command that needs a session, run in a terminal, asks `Sign in now? [Y/n]`, signs you in, and
+carries on. Without a terminal, with `--no-input`, or when `CI` is set, it never asks: it prints
+`You're not signed in. Run authproxy login to get started.` (or `Your session expired. …`) to
+stderr and exits with `4`.
+
+#### Renamed commands (v0.3)
+
+Before v0.3, multi-word resources were split at the first word: `authproxy identity
+providers-list`, `authproxy access policies-get`, `authproxy site stats`. They are now one group
+each: `authproxy identity-providers list`, `authproxy access-policies get`, `authproxy sites
+stats` (and `org …` is now `orgs …`). The old names still work for now and print a note on
+stderr with the new one; they will be removed in a later release.
 
 ### Global flags
 
@@ -112,8 +139,12 @@ authproxy sites create --help        # flags for one command
 |------|---------|
 | `--json` | Print the raw JSON response. |
 | `--verbose` | Log requests to stderr (tokens are always redacted). |
+| `--no-input` | Never ask a question; fail instead (also when `CI` is set). |
 | `--version` | Print the CLI version. |
 | `--staging` | Target AuthProxy's staging environment instead of production (used to develop AuthProxy itself). |
+
+Help and other human output is plain text when stdout is not a terminal or `NO_COLOR` is set,
+and wraps to the terminal width (`COLUMNS` overrides it).
 
 ### Tunnels: the connector shortcut
 
@@ -140,14 +171,16 @@ with `127`.
 
 ### Exit codes
 
-`0` success · `1` generic error · `2` usage error · `3` OAuth or permission error (for example, a
-write command with a read-only token) · `4` sign in again · `127` `authproxy tunnel` could not
+`0` success · `1` generic error · `2` usage error (including an unknown command) · `3` OAuth or permission error (for example, a
+write command with a read-only token) · `4` sign in first (not signed in, or the session expired) · `127` `authproxy tunnel` could not
 find the connector (otherwise `authproxy tunnel` exits with the connector's own code).
 
 ### Files
 
 The session lives in `~/.config/authproxy/credentials.json` (`$XDG_CONFIG_HOME` is honoured;
-`%APPDATA%\authproxy` on Windows). `AUTHPROXY_CONFIG_DIR` overrides the directory.
+`%APPDATA%\authproxy` on Windows). `AUTHPROXY_CONFIG_DIR` overrides the directory. The last
+manifest is cached next to it (`manifest-prod.json`): commands reuse it for five minutes, and help
+falls back to it when you are signed out or offline.
 
 ## Security
 

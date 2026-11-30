@@ -1,14 +1,16 @@
 //! CLI entry logic.
 //!
-//! `login` / `logout` are the only built-in commands (plus the `tunnel` shortcut, handled in
-//! `main` before this runs: see `tunnel.rs`). Everything else is
-//! generated at runtime from the deployed `/api/_manifest`, so the command set
-//! never drifts from the API. Global flags: `--staging`, `--json`, `--verbose`,
-//! `--help`, `--version`.
+//! Built-in commands: `login`, `status`, `logout`, `help`, `version` (plus the `tunnel`
+//! shortcut, handled in `main` before this runs: see `tunnel.rs`). Everything else is
+//! generated at runtime from the deployed `/api/_manifest`, so the command set never drifts
+//! from the API: `authproxy <group> <command> [flags]`, for example `authproxy sites list`.
+//! Help comes in tiers (see `help.rs`). Global flags: `--staging`, `--json`, `--verbose`,
+//! `--no-input`, `--help`, `--version`.
 
 use crate::args::{self, Flags};
 use crate::config::{self, EnvConfig};
-use crate::error::AppError;
+use crate::error::{AppError, LoginReason};
+use crate::help;
 use crate::httpcore::{Http, TransportFn};
 use crate::json::{self, num_from_i64, Json};
 use crate::manifest::{self, Command};
@@ -16,23 +18,43 @@ use crate::oauth::{self, PollHooks};
 use crate::output::{self, sanitize};
 use crate::session;
 use crate::store::{self, Credentials};
+use crate::term::Term;
 
 const DEFAULT_SCOPE: &str = "dashboard:read dashboard:write offline_access";
 const MANIFEST_TTL_MS: i128 = 5 * 60_000;
 
 /// Injectable side effects so the whole flow is unit-testable without network,
-/// real time, or real stdout/stderr.
+/// real time, a real terminal, or real stdout/stderr.
+#[derive(Clone, Copy)]
 pub struct Deps<'a> {
     pub transport: &'a TransportFn<'a>,
     pub out: &'a dyn Fn(&str),
     pub err: &'a dyn Fn(&str),
     pub sleep: &'a dyn Fn(u64),
     pub now_ms: &'a dyn Fn() -> i128,
+    /// Ask a question on stderr (no newline) and read one line from stdin; `None` on EOF.
+    /// Only called when `term.interactive`.
+    pub prompt: &'a dyn Fn(&str) -> Option<String>,
+    /// What the terminal can do (prompts, style, width).
+    pub term: Term,
 }
 
 /// Parse the CLI args and run. Returns a process exit code (0 = success).
 pub fn run(argv: &[String], deps: &Deps) -> i32 {
-    let parsed = args::parse_args(argv);
+    // `--no-input` is matched literally: the generic parser would read it as `--input=false`.
+    let no_input = argv.iter().any(|a| a == "--no-input");
+    let argv: Vec<String> = argv
+        .iter()
+        .filter(|a| *a != "--no-input")
+        .cloned()
+        .collect();
+    let mut deps = *deps;
+    if no_input {
+        deps.term.interactive = false;
+    }
+    let deps = &deps;
+
+    let parsed = args::parse_args(&argv);
     let flags = &parsed.flags;
 
     let env = match config::resolve_env(args::has_flag(flags, "staging")) {
@@ -62,27 +84,30 @@ pub fn run(argv: &[String], deps: &Deps) -> i32 {
         return 0;
     }
 
-    let cmd = parsed.positionals.first().map(|s| s.as_str());
-
-    // No command (or `--help` with no command) → top-level help.
-    if cmd.is_none() {
-        (deps.out)(&top_level_help(&env, &http).unwrap_or_else(|_| top_level_help_static()));
-        return 0;
-    }
-    let cmd = cmd.unwrap();
-
-    let result = match cmd {
-        "login" => cmd_login(&env, flags, &http, deps),
-        "logout" => cmd_logout(&env, &http, deps),
-        "help" => {
-            (deps.out)(&top_level_help(&env, &http).unwrap_or_else(|_| top_level_help_static()));
+    let positionals = &parsed.positionals;
+    let wants_help = args::has_flag(flags, "help");
+    let result = match positionals.first().map(String::as_str) {
+        None => cmd_help(&env, &[], flags, &http, deps),
+        Some("help") => cmd_help(&env, &positionals[1..], flags, &http, deps),
+        Some(name) if wants_help && help::builtin(name).is_some() => {
+            cmd_help(&env, &positionals[..1], flags, &http, deps)
+        }
+        Some("login") => cmd_login(&env, flags, &http, deps),
+        Some("logout") => cmd_logout(&env, &http, deps),
+        Some("status") => cmd_status(&env, json, deps),
+        Some("version") => {
+            (deps.out)(&version_string());
             Ok(0)
         }
-        _ => cmd_dynamic(&env, &parsed.positionals, flags, json, &http, deps),
+        _ => cmd_dynamic(&env, positionals, flags, json, &http, deps),
     };
 
     match result {
         Ok(code) => code,
+        Err(AppError::NeedsLogin(reason)) => {
+            (deps.err)(reason.message());
+            4
+        }
         Err(AppError::Relogin(m)) => {
             (deps.err)(&m);
             4
@@ -99,6 +124,35 @@ pub fn run(argv: &[String], deps: &Deps) -> i32 {
             (deps.err)(&format!("error: {m}"));
             1
         }
+    }
+}
+
+/// Valid credentials, or — in a terminal, when signing in would fix it — an offer to sign in
+/// now and carry on. Without a terminal (or with `--no-input` / `CI`) it never asks: the
+/// caller exits 4 with the message.
+fn ensure_session(env: &EnvConfig, http: &Http, deps: &Deps) -> Result<Credentials, AppError> {
+    match session::get_valid_credentials(http, env, (deps.now_ms)()) {
+        Err(AppError::NeedsLogin(reason)) if deps.term.interactive => {
+            (deps.err)(reason.headline());
+            let yes = (deps.prompt)("Sign in now? [Y/n] ")
+                .map(|a| matches!(a.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes"))
+                .unwrap_or(false);
+            if !yes {
+                return Err(AppError::Relogin(
+                    "Run `authproxy login` when you're ready.".into(),
+                ));
+            }
+            // The login chatter goes to stderr so the command's own output stays clean
+            // (`--json` callers in a terminal still get only JSON on stdout).
+            let login_deps = Deps {
+                out: deps.err,
+                ..*deps
+            };
+            cmd_login(env, &Flags::default(), http, &login_deps)?;
+            (deps.err)("");
+            session::get_valid_credentials(http, env, (deps.now_ms)())
+        }
+        other => other,
     }
 }
 
@@ -209,6 +263,53 @@ fn cmd_logout(env: &EnvConfig, http: &Http, deps: &Deps) -> Result<i32, AppError
     Ok(0)
 }
 
+/// `authproxy status`: the saved session, without a network call.
+fn cmd_status(env: &EnvConfig, json: bool, deps: &Deps) -> Result<i32, AppError> {
+    let creds = store::load_credentials(&env.name);
+    if json {
+        let mut o = vec![
+            ("signedIn".to_string(), Json::Bool(creds.is_some())),
+            (
+                "environment".to_string(),
+                Json::Str(env.name.as_str().into()),
+            ),
+            ("apiBase".to_string(), Json::Str(env.api_base.clone())),
+        ];
+        if let Some(c) = &creds {
+            o.push(("scope".into(), Json::Str(c.scope.clone())));
+            o.push(("expiresAt".into(), num_from_i64(c.expires_at)));
+            o.push(("refreshable".into(), Json::Bool(c.refresh_token.is_some())));
+        }
+        (deps.out)(&Json::Obj(o).to_pretty());
+        return Ok(if creds.is_some() { 0 } else { 4 });
+    }
+    let creds = creds.ok_or(AppError::NeedsLogin(LoginReason::NotSignedIn))?;
+    (deps.out)(&format!(
+        "Signed in to {} ({}).",
+        env.name.as_str(),
+        creds.api_base
+    ));
+    (deps.out)(&format!("Scope: {}", creds.scope));
+    let left_ms = creds.expires_at as i128 - (deps.now_ms)();
+    let renew = if creds.refresh_token.is_some() {
+        " It is renewed automatically."
+    } else {
+        " Sign in again when it does."
+    };
+    if left_ms > 0 {
+        let mins = (left_ms / 60_000).max(1);
+        (deps.out)(&format!(
+            "The access token expires in {mins} minute{}.{renew}",
+            if mins == 1 { "" } else { "s" }
+        ));
+    } else if creds.refresh_token.is_some() {
+        (deps.out)("The access token expired. It is renewed on the next command.");
+    } else {
+        return Err(AppError::NeedsLogin(LoginReason::Expired));
+    }
+    Ok(0)
+}
+
 // --------------------------------------------------------------------------
 // dynamic (manifest-driven) commands
 // --------------------------------------------------------------------------
@@ -233,18 +334,103 @@ fn strip_global_flags(flags: &Flags) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-fn match_command<'a>(commands: &'a [Command], positionals: &[String]) -> Option<&'a Command> {
-    let two = positionals
+/// What a command path (`["sites", "get"]`) names.
+enum Resolved<'a> {
+    /// A command; `true` when reached through its deprecated pre-0.3 name.
+    Command(&'a Command, bool),
+    /// A group with no command: show its help.
+    Group(String),
+    /// Nothing: the message lines to print.
+    Unknown(Vec<String>),
+}
+
+fn resolve<'a>(commands: &'a [Command], path: &[String]) -> Resolved<'a> {
+    let first = path.first().map(String::as_str).unwrap_or_default();
+    let second = path.get(1).map(String::as_str);
+
+    if let Some(action) = second {
+        if let Some(c) = commands
+            .iter()
+            .find(|c| c.group == first && c.action == action)
+        {
+            return Resolved::Command(c, false);
+        }
+        // TODO(0.4): drop the pre-0.3 names (`identity providers-list`).
+        let two = format!("{first} {action}");
+        if let Some(c) = commands
+            .iter()
+            .find(|c| c.legacy_name == two && c.name != two)
+        {
+            return Resolved::Command(c, true);
+        }
+    }
+    if let Some(c) = commands
         .iter()
-        .take(2)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let one = positionals.first().cloned().unwrap_or_default();
-    commands
-        .iter()
-        .find(|c| c.name == two)
-        .or_else(|| commands.iter().find(|c| c.name == one))
+        .find(|c| c.name == first || (c.legacy_name == first && c.name != first))
+    {
+        return Resolved::Command(c, c.name != first);
+    }
+
+    let group_exists = commands.iter().any(|c| c.group == first);
+    match (group_exists, second) {
+        (true, None) => Resolved::Group(first.to_string()),
+        (true, Some(action)) => {
+            let actions: Vec<&str> = commands
+                .iter()
+                .filter(|c| c.group == first)
+                .map(|c| c.action.as_str())
+                .collect();
+            let mut lines = vec![format!(
+                "error: unknown command `authproxy {first} {action}`."
+            )];
+            if let Some(s) = help::suggest(action, &actions) {
+                lines.push(format!("Did you mean `authproxy {first} {s}`?"));
+            }
+            lines.push(format!("Run `authproxy {first} help` to see its commands."));
+            Resolved::Unknown(lines)
+        }
+        (false, _) => {
+            let mut names: Vec<&str> = help::groups(commands)
+                .into_iter()
+                .map(|(g, _)| {
+                    commands
+                        .iter()
+                        .find(|c| c.group == g)
+                        .unwrap()
+                        .group
+                        .as_str()
+                })
+                .collect();
+            names.extend(help::BUILTINS.iter().map(|b| b.name));
+            let mut lines = vec![format!("error: unknown command `authproxy {first}`.")];
+            if let Some(s) = help::suggest(first, &names) {
+                lines.push(format!("Did you mean `authproxy {s}`?"));
+            }
+            lines.push("Run `authproxy help` to see the commands.".to_string());
+            Resolved::Unknown(lines)
+        }
+    }
+}
+
+fn deprecation_note(c: &Command, deps: &Deps) {
+    (deps.err)(&format!(
+        "note: `authproxy {}` is now `authproxy {}`; the old name will stop working in a future release.",
+        c.legacy_name, c.name
+    ));
+}
+
+/// Split a trailing (or inner) `help` token off a command path: `sites help` → (`sites`, true).
+fn split_help(positionals: &[String]) -> (Vec<String>, bool) {
+    let mut help = false;
+    let mut path = Vec::new();
+    for (i, p) in positionals.iter().enumerate() {
+        if i > 0 && p == "help" {
+            help = true;
+        } else {
+            path.push(p.clone());
+        }
+    }
+    (path, help)
 }
 
 fn cmd_dynamic(
@@ -255,23 +441,37 @@ fn cmd_dynamic(
     http: &Http,
     deps: &Deps,
 ) -> Result<i32, AppError> {
-    let creds = session::get_valid_credentials(http, env, (deps.now_ms)())?;
+    let (path, help_token) = split_help(positionals);
+    // A bare group (`authproxy sites`) is a help request too; when the saved manifest knows the
+    // group, answer it like `authproxy sites help` (no sign-in needed for help).
+    let bare_known_group = path.len() == 1
+        && cached_commands(env, None).is_some_and(|c| c.iter().any(|x| x.group == path[0]));
+    if help_token || bare_known_group || args::has_flag(flags, "help") {
+        return cmd_help(env, &path, flags, http, deps);
+    }
+
+    let creds = ensure_session(env, http, deps)?;
     let commands = load_manifest_commands(env, &creds.access_token, http)?;
 
-    let command = match match_command(&commands, positionals) {
-        Some(c) => c,
-        None => {
-            (deps.err)(&format!("Unknown command: {}", positionals.join(" ")));
-            (deps.err)("");
-            (deps.err)(&render_command_list(&commands));
+    let command = match resolve(&commands, &path) {
+        Resolved::Command(c, legacy) => {
+            if legacy {
+                deprecation_note(c, deps);
+            }
+            c
+        }
+        Resolved::Group(g) => {
+            let cmds = help::group_commands(&commands, &g);
+            (deps.out)(&help::render_group(&deps.term, &g, &cmds, &commands));
+            return Ok(0);
+        }
+        Resolved::Unknown(lines) => {
+            for l in lines {
+                (deps.err)(&l);
+            }
             return Ok(2);
         }
     };
-
-    if args::has_flag(flags, "help") {
-        (deps.out)(&render_command_help(command));
-        return Ok(0);
-    }
 
     let req = manifest::build_request(command, &env.api_base, &strip_global_flags(flags))?;
     let (status, body) = http
@@ -334,35 +534,34 @@ fn manifest_cache_path(env: &EnvConfig) -> std::path::PathBuf {
     store::config_dir().join(format!("manifest-{}.json", env.name.as_str()))
 }
 
+/// The commands from the on-disk manifest cache, if it is younger than `max_age_ms`
+/// (`None`: any age — used for help when the live manifest can't be fetched).
+fn cached_commands(env: &EnvConfig, max_age_ms: Option<i128>) -> Option<Vec<Command>> {
+    let raw = std::fs::read_to_string(manifest_cache_path(env)).ok()?;
+    let cached = json::parse(&raw).ok()?;
+    let fetched_at = cached.get("fetchedAt").and_then(Json::as_i64).unwrap_or(0) as i128;
+    if let Some(max) = max_age_ms {
+        if crate::clock_now_ms() - fetched_at >= max {
+            return None;
+        }
+    }
+    manifest::build_commands(cached.get("doc")?).ok()
+}
+
 fn load_manifest_commands(
     env: &EnvConfig,
     bearer: &str,
     http: &Http,
 ) -> Result<Vec<Command>, AppError> {
-    let cache_path = manifest_cache_path(env);
-    if cache_path.exists() {
-        if let Ok(raw) = std::fs::read_to_string(&cache_path) {
-            if let Ok(cached) = json::parse(&raw) {
-                let fetched_at =
-                    cached.get("fetchedAt").and_then(Json::as_i64).unwrap_or(0) as i128;
-                if let Some(doc) = cached.get("doc") {
-                    if ((crate::clock_now_ms()) - fetched_at) < MANIFEST_TTL_MS {
-                        if let Ok(cmds) = manifest::build_commands(doc) {
-                            return Ok(cmds);
-                        }
-                    }
-                }
-            }
-        }
+    if let Some(cmds) = cached_commands(env, Some(MANIFEST_TTL_MS)) {
+        return Ok(cmds);
     }
 
     let (status, body) = http
         .authed_request(&config::manifest_url(env), "GET", None, bearer)
         .map_err(|e| AppError::Generic(e.to_string()))?;
     if status == 401 {
-        return Err(AppError::Relogin(
-            "Your session is no longer valid. Run `authproxy login`.".into(),
-        ));
+        return Err(AppError::NeedsLogin(LoginReason::Expired));
     }
     if !(200..300).contains(&status) {
         return Err(AppError::Generic(format!(
@@ -382,7 +581,7 @@ fn load_manifest_commands(
         cache.push(("hash".to_string(), Json::Str(h.to_string())));
     }
     // Cache is an optimization; ignore write failures.
-    let _ = store::write_private_file(&cache_path, &Json::Obj(cache).to_compact());
+    let _ = store::write_private_file(&manifest_cache_path(env), &Json::Obj(cache).to_compact());
 
     manifest::build_commands(&body)
 }
@@ -395,118 +594,116 @@ fn version_string() -> String {
     format!("authproxy {}", config::cli_version())
 }
 
-fn render_command_list(commands: &[Command]) -> String {
-    let mut lines = vec!["Commands:".to_string()];
-    let width = commands.iter().map(|c| c.name.len()).max().unwrap_or(0);
-    for c in commands {
-        lines.push(format!(
-            "  {}  {}",
-            pad_end(&c.name, width),
-            sanitize(&c.summary)
-        ));
-    }
-    lines.join("\n")
-}
-
-fn render_command_help(command: &Command) -> String {
-    let mut lines = vec![
-        format!(
-            "authproxy {} — {}",
-            command.name,
-            sanitize(&command.summary)
-        ),
-        String::new(),
-        format!("  {} {}", command.method, command.path_template),
-    ];
-    if let Some(scope) = &command.scope {
-        lines.push(format!("  scope: {scope}"));
-    }
-    if !command.flags.is_empty() {
-        lines.push(String::new());
-        lines.push("Flags:".to_string());
-        let width = command
-            .flags
-            .iter()
-            .map(|f| f.name.len())
-            .max()
-            .unwrap_or(0);
-        for f in &command.flags {
-            let req = if f.required { " (required)" } else { "" };
-            let ty = if f.flag_type == manifest::FlagType::Array {
-                format!("{}[]", f.items_type.map(|t| t.label()).unwrap_or("string"))
-            } else {
-                f.flag_type.label().to_string()
-            };
-            let en = f
-                .enum_values
-                .as_ref()
-                .map(|e| format!(" [{}]", sanitize(&e.join("|"))))
-                .unwrap_or_default();
-            let desc = f
-                .description
-                .as_ref()
-                .map(|d| format!(" — {}", sanitize(d)))
-                .unwrap_or_default();
-            lines.push(format!(
-                "  --{}  {}{}{}{}",
-                pad_end(&f.name, width),
-                ty,
-                en,
-                req,
-                desc
+/// The commands for a help screen, without ever prompting: the live manifest when signed in,
+/// else the last saved one (any age). Also says why we're signed out, for the banner.
+fn help_commands(
+    env: &EnvConfig,
+    http: &Http,
+    deps: &Deps,
+) -> (Option<Vec<Command>>, Option<LoginReason>) {
+    let creds = match session::get_valid_credentials(http, env, (deps.now_ms)()) {
+        Ok(c) => c,
+        Err(AppError::NeedsLogin(r)) => return (cached_commands(env, None), Some(r)),
+        Err(e) => {
+            (deps.err)(&e.to_string());
+            return (cached_commands(env, None), None);
+        }
+    };
+    match load_manifest_commands(env, &creds.access_token, http) {
+        Ok(cmds) => (Some(cmds), None),
+        Err(AppError::NeedsLogin(r)) => (cached_commands(env, None), Some(r)),
+        Err(e) => {
+            let cached = cached_commands(env, None);
+            (deps.err)(&format!(
+                "warning: couldn't load the command list ({e}){}",
+                if cached.is_some() {
+                    "; showing the last one saved."
+                } else {
+                    "."
+                }
             ));
+            (cached, None)
         }
     }
-    lines.join("\n")
 }
 
-fn top_level_help_static() -> String {
-    [
-        version_string(),
-        String::new(),
-        "Usage: authproxy [--staging] [--json] [--verbose] <command> [flags]".to_string(),
-        String::new(),
-        "Built-in commands:".to_string(),
-        "  login            Sign in via the device grant (opens a browser code flow).".to_string(),
-        "  logout           Revoke and clear the cached session.".to_string(),
-        "  help             Show this help (lists API commands when logged in).".to_string(),
-        "  tunnel ...       Run the AuthProxy connector (authproxy-connector) with these arguments."
-            .to_string(),
-        String::new(),
-        "All other commands are generated from the deployed API manifest.".to_string(),
-        "Run `authproxy help` while logged in to list them, or `authproxy <command> --help`."
-            .to_string(),
-        String::new(),
-        "Global flags:".to_string(),
-        "  --staging        Target the staging environment (default: production).".to_string(),
-        "  --json           Print raw JSON output.".to_string(),
-        "  --verbose        Log requests to stderr (secrets are redacted).".to_string(),
-        "  --version        Print the CLI version.".to_string(),
-    ]
-    .join("\n")
-}
+/// `authproxy help [<group> [<command>]]`, `authproxy <group> help`, `… --help`.
+fn cmd_help(
+    env: &EnvConfig,
+    path: &[String],
+    flags: &Flags,
+    http: &Http,
+    deps: &Deps,
+) -> Result<i32, AppError> {
+    let term = &deps.term;
+    if let [name] = path {
+        if let Some(b) = help::builtin(name) {
+            (deps.out)(&format!(
+                "{}\n\n{}",
+                term.bold(&format!("authproxy {}: {}", b.name, b.summary)),
+                b.help
+            ));
+            return Ok(0);
+        }
+    }
 
-fn top_level_help(env: &EnvConfig, http: &Http) -> Result<String, AppError> {
-    let base = top_level_help_static();
-    let creds = match store::load_credentials(&env.name) {
+    let (cached, signed_out) = help_commands(env, http, deps);
+    let listing = args::has_flag(flags, "json") || args::has_flag(flags, "all");
+    if path.is_empty() && !listing {
+        let mut banner = signed_out.map(|r| r.message());
+        if let Some(b) = banner {
+            // The banner is for the person at the terminal; piped help stays clean.
+            if !term.stdout_tty {
+                (deps.err)(b);
+                banner = None;
+            }
+        }
+        (deps.out)(&help::render_top(
+            term,
+            &config::cli_version(),
+            cached.as_deref(),
+            banner,
+        ));
+        return Ok(0);
+    }
+
+    // Everything below needs the commands: offer to sign in if we have none.
+    let commands = match cached {
         Some(c) => c,
-        None => return Ok(base),
+        None => {
+            let creds = ensure_session(env, http, deps)?;
+            load_manifest_commands(env, &creds.access_token, http)?
+        }
     };
-    let commands = load_manifest_commands(env, &creds.access_token, http)?;
-    let list = render_command_list(&commands);
-    let body = list.split('\n').skip(1).collect::<Vec<_>>().join("\n");
-    Ok(format!(
-        "{base}\n\nAPI commands ({}):\n{body}",
-        env.name.as_str()
-    ))
-}
 
-fn pad_end(s: &str, width: usize) -> String {
-    let len = s.chars().count();
-    if len >= width {
-        s.to_string()
-    } else {
-        format!("{}{}", s, " ".repeat(width - len))
+    if path.is_empty() {
+        if args::has_flag(flags, "json") {
+            (deps.out)(&help::render_json(&commands));
+        } else {
+            (deps.out)(&help::render_all(term, &commands));
+        }
+        return Ok(0);
+    }
+
+    match resolve(&commands, path) {
+        Resolved::Command(c, legacy) => {
+            if legacy {
+                deprecation_note(c, deps);
+            }
+            (deps.out)(&help::render_command(term, c, &commands));
+            Ok(0)
+        }
+        Resolved::Group(g) => {
+            let cmds = help::group_commands(&commands, &g);
+            (deps.out)(&help::render_group(term, &g, &cmds, &commands));
+            Ok(0)
+        }
+        Resolved::Unknown(lines) => {
+            for l in lines {
+                (deps.err)(&l);
+            }
+            Ok(2)
+        }
     }
 }
 
@@ -522,6 +719,10 @@ mod tests {
         out: RefCell<Vec<String>>,
         err: RefCell<Vec<String>>,
         requests: RefCell<Vec<HttpRequest>>,
+        /// The questions asked, and the answers to give (in order; `None` = EOF).
+        prompts: RefCell<Vec<String>>,
+        answers: RefCell<Vec<Option<String>>>,
+        term: std::cell::Cell<Term>,
     }
 
     fn future_creds() -> Credentials {
@@ -543,6 +744,15 @@ mod tests {
         let err = |s: &str| cap.err.borrow_mut().push(s.to_string());
         let sleep = |_ms: u64| {};
         let now = || crate::clock_now_ms();
+        let prompt = |q: &str| -> Option<String> {
+            cap.prompts.borrow_mut().push(q.to_string());
+            let mut a = cap.answers.borrow_mut();
+            if a.is_empty() {
+                None
+            } else {
+                a.remove(0)
+            }
+        };
         let transport = |req: &HttpRequest| -> std::io::Result<HttpResponse> {
             cap.requests.borrow_mut().push(req.clone());
             let base = req.url.split('?').next().unwrap_or(&req.url);
@@ -564,6 +774,8 @@ mod tests {
             err: &err,
             sleep: &sleep,
             now_ms: &now,
+            prompt: &prompt,
+            term: cap.term.get(),
         };
         run(&argv, &deps)
     }
@@ -573,7 +785,47 @@ mod tests {
             out: RefCell::new(vec![]),
             err: RefCell::new(vec![]),
             requests: RefCell::new(vec![]),
+            prompts: RefCell::new(vec![]),
+            answers: RefCell::new(vec![]),
+            term: std::cell::Cell::new(Term::plain(80)),
         }
+    }
+
+    /// A person at a terminal: prompts allowed, stdout is a TTY (no color, for stable text).
+    fn tty_cap(answers: &[Option<&str>]) -> Captured {
+        let c = cap();
+        c.term.set(Term {
+            interactive: true,
+            stdout_tty: true,
+            color: false,
+            width: 80,
+        });
+        *c.answers.borrow_mut() = answers.iter().map(|a| a.map(str::to_string)).collect();
+        c
+    }
+
+    fn manifest_route() -> (&'static str, u16, String) {
+        (
+            "GET https://dash.authproxy.app/api/_manifest",
+            200,
+            sample_manifest_str().to_string(),
+        )
+    }
+
+    fn login_routes() -> Vec<(&'static str, u16, String)> {
+        vec![
+            ("POST https://authproxy.app/_as/register", 201, r#"{"client_id":"ap_client_x"}"#.into()),
+            ("POST https://authproxy.app/_as/device_authorization", 200, r#"{"device_code":"ap_dc_1","user_code":"BCDF-GHJK","verification_uri":"https://authproxy.app/_as/device","interval":0,"expires_in":600}"#.into()),
+            ("POST https://authproxy.app/_as/token", 200, r#"{"access_token":"ap_at_live","refresh_token":"ap_rt_live","token_type":"Bearer","expires_in":3600,"scope":"dashboard:read dashboard:write offline_access"}"#.into()),
+        ]
+    }
+
+    fn sites_route() -> (&'static str, u16, String) {
+        (
+            "GET https://dash.authproxy.app/api/acme/sites",
+            200,
+            r#"{"sites":[{"slug":"blog","enabled":1}]}"#.into(),
+        )
     }
 
     #[test]
@@ -859,6 +1111,357 @@ mod tests {
                 .collect();
             assert!(revoked.iter().any(|b| b.contains("token=ap_rt_live")));
             assert!(revoked.iter().any(|b| b.contains("token=ap_at_live")));
+        });
+    }
+
+    // ---- help tiers ------------------------------------------------------
+
+    #[test]
+    fn top_level_help_lists_groups_only() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            for argv in [&[][..], &["help"][..], &["--help"][..]] {
+                let c = cap();
+                assert_eq!(run_with(argv, vec![manifest_route()], &c), 0);
+                let out = c.out.borrow().join("\n");
+                assert!(out.contains("Get started"), "{out}");
+                assert!(out.contains("\n  sites "));
+                assert!(out.contains("\n  orgs "));
+                assert!(!out.contains("Create a site in an organization"));
+                assert!(!out.contains("not signed in"));
+                assert!(c.err.borrow().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn group_help_forms_agree() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            let mut outputs = Vec::new();
+            for argv in [
+                &["sites", "help"][..],
+                &["sites", "--help"][..],
+                &["help", "sites"][..],
+                &["sites"][..],
+            ] {
+                let c = cap();
+                assert_eq!(run_with(argv, vec![manifest_route()], &c), 0, "{argv:?}");
+                outputs.push(c.out.borrow().join("\n"));
+            }
+            assert!(outputs[0].contains("authproxy sites (4 commands)"));
+            assert!(outputs[0].contains("Create a site in an organization and bring it live."));
+            assert!(outputs.iter().all(|o| *o == outputs[0]));
+        });
+    }
+
+    #[test]
+    fn command_help_forms_agree() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            let mut outputs = Vec::new();
+            for argv in [
+                &["sites", "create", "--help"][..],
+                &["sites", "create", "help"][..],
+                &["help", "sites", "create"][..],
+                &["sites", "create", "-h"][..],
+            ] {
+                let c = cap();
+                assert_eq!(run_with(argv, vec![manifest_route()], &c), 0, "{argv:?}");
+                outputs.push(c.out.borrow().join("\n"));
+            }
+            assert!(outputs[0].starts_with("authproxy sites create"));
+            assert!(outputs[0].contains("Example"));
+            assert!(outputs.iter().all(|o| *o == outputs[0]));
+        });
+    }
+
+    #[test]
+    fn unknown_names_suggest_the_closest() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            let c = cap();
+            assert_eq!(run_with(&["sitez", "list"], vec![manifest_route()], &c), 2);
+            let err = c.err.borrow().join("\n");
+            assert!(err.contains("unknown command `authproxy sitez`"), "{err}");
+            assert!(err.contains("Did you mean `authproxy sites`?"));
+
+            let c = cap();
+            assert_eq!(run_with(&["sites", "lst"], vec![manifest_route()], &c), 2);
+            assert!(c
+                .err
+                .borrow()
+                .join("\n")
+                .contains("Did you mean `authproxy sites list`?"));
+
+            let c = cap();
+            assert_eq!(run_with(&["help", "sitez"], vec![manifest_route()], &c), 2);
+        });
+    }
+
+    #[test]
+    fn legacy_names_still_run_with_a_note() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            let c = cap();
+            let code = run_with(
+                &["site", "access-logs", "--org", "acme", "--slug", "blog"],
+                vec![
+                    manifest_route(),
+                    (
+                        "GET https://dash.authproxy.app/api/acme/sites/blog/access-logs",
+                        200,
+                        r#"{"entries":[]}"#.into(),
+                    ),
+                ],
+                &c,
+            );
+            assert_eq!(code, 0);
+            let err = c.err.borrow().join("\n");
+            assert!(
+                err.contains("`authproxy site access-logs` is now `authproxy sites access-logs`"),
+                "{err}"
+            );
+            // The note is on stderr only: stdout stays the command's output.
+            assert!(!c.out.borrow().join("\n").contains("note:"));
+        });
+    }
+
+    #[test]
+    fn help_json_lists_every_command() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            let c = cap();
+            assert_eq!(run_with(&["help", "--json"], vec![manifest_route()], &c), 0);
+            let parsed = json::parse(&c.out.borrow().join("\n")).unwrap();
+            assert_eq!(parsed.as_array().unwrap().len(), 6);
+
+            let c = cap();
+            assert_eq!(run_with(&["help", "--all"], vec![manifest_route()], &c), 0);
+            assert_eq!(
+                c.out
+                    .borrow()
+                    .join("\n")
+                    .lines()
+                    .filter(|l| l.starts_with("  "))
+                    .count(),
+                6
+            );
+        });
+    }
+
+    #[test]
+    fn builtin_help_does_not_run_the_command() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let c = cap();
+            // No routes: `login --help` must not start a device flow.
+            assert_eq!(run_with(&["login", "--help"], vec![], &c), 0);
+            assert!(c.out.borrow().join("\n").contains("Usage: authproxy login"));
+            assert!(c.requests.borrow().is_empty());
+        });
+    }
+
+    // ---- signed out ------------------------------------------------------
+
+    #[test]
+    fn signed_out_top_level_shows_banner_in_a_terminal() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let c = tty_cap(&[]);
+            assert_eq!(run_with(&[], vec![], &c), 0);
+            let out = c.out.borrow().join("\n");
+            assert!(out.starts_with("You're not signed in. Run `authproxy login` to get started."));
+            assert!(out.contains("Get started"));
+            assert!(out.contains("Sign in to see them"));
+            assert!(c.requests.borrow().is_empty());
+            assert!(c.prompts.borrow().is_empty()); // help never prompts
+        });
+    }
+
+    #[test]
+    fn signed_out_top_level_piped_keeps_stdout_clean() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let c = cap();
+            assert_eq!(run_with(&["help"], vec![], &c), 0);
+            assert!(!c.out.borrow().join("\n").contains("not signed in"));
+            assert!(c.err.borrow().join("\n").contains("You're not signed in."));
+        });
+    }
+
+    #[test]
+    fn signed_out_help_uses_the_saved_manifest() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let env = config::resolve_env(false).unwrap();
+            let stale = Json::Obj(vec![
+                ("fetchedAt".into(), num_from_i64(0)),
+                ("doc".into(), json::parse(sample_manifest_str()).unwrap()),
+            ]);
+            store::ensure_dir().unwrap();
+            store::write_private_file(&manifest_cache_path(&env), &stale.to_compact()).unwrap();
+            let c = cap();
+            assert_eq!(run_with(&["sites", "help"], vec![], &c), 0);
+            assert!(c
+                .out
+                .borrow()
+                .join("\n")
+                .contains("authproxy sites (4 commands)"));
+            assert!(c.requests.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn signed_out_bare_group_uses_the_saved_manifest_too() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let env = config::resolve_env(false).unwrap();
+            let stale = Json::Obj(vec![
+                ("fetchedAt".into(), num_from_i64(0)),
+                ("doc".into(), json::parse(sample_manifest_str()).unwrap()),
+            ]);
+            store::ensure_dir().unwrap();
+            store::write_private_file(&manifest_cache_path(&env), &stale.to_compact()).unwrap();
+            let c = tty_cap(&[]);
+            assert_eq!(run_with(&["sites"], vec![], &c), 0);
+            assert!(c
+                .out
+                .borrow()
+                .join("\n")
+                .contains("authproxy sites (4 commands)"));
+            assert!(c.prompts.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn signed_out_group_help_without_a_saved_manifest_needs_sign_in() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let c = cap();
+            assert_eq!(run_with(&["sites", "help"], vec![], &c), 4);
+            assert!(c.err.borrow().join("\n").contains("Run `authproxy login`"));
+        });
+    }
+
+    #[test]
+    fn signed_out_command_without_a_terminal_exits_4_without_asking() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let c = cap();
+            assert_eq!(run_with(&["sites", "list", "--org", "acme"], vec![], &c), 4);
+            assert_eq!(
+                c.err.borrow().join("\n"),
+                "You're not signed in. Run `authproxy login` to get started."
+            );
+            assert!(c.prompts.borrow().is_empty());
+            assert!(c.out.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn no_input_never_asks_even_in_a_terminal() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let c = tty_cap(&[Some("y")]);
+            let code = run_with(
+                &["sites", "list", "--org", "acme", "--no-input"],
+                vec![],
+                &c,
+            );
+            assert_eq!(code, 4);
+            assert!(c.prompts.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn signed_out_command_in_a_terminal_offers_to_sign_in_then_runs() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let c = tty_cap(&[Some("\n")]); // Enter = yes
+            let mut routes = login_routes();
+            routes.push(manifest_route());
+            routes.push(sites_route());
+            let code = run_with(&["sites", "list", "--org", "acme", "--json"], routes, &c);
+            assert_eq!(code, 0);
+            assert_eq!(c.prompts.borrow().as_slice(), ["Sign in now? [Y/n] "]);
+            let err = c.err.borrow().join("\n");
+            assert!(err.starts_with("You're not signed in."));
+            assert!(err.contains("BCDF-GHJK")); // the device code went to stderr…
+                                                // …so stdout is exactly the command's JSON.
+            let parsed = json::parse(&c.out.borrow().join("\n")).unwrap();
+            assert!(parsed.get("sites").is_some());
+            assert!(store::load_credentials(&config::EnvName::Prod).is_some());
+        });
+    }
+
+    #[test]
+    fn declining_the_sign_in_offer_exits_4() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            for answer in [Some("n"), None] {
+                let c = tty_cap(&[answer]);
+                let code = run_with(&["sites", "list", "--org", "acme"], vec![], &c);
+                assert_eq!(code, 4);
+                assert!(c.err.borrow().join("\n").contains("Run `authproxy login`"));
+                assert!(c.requests.borrow().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn expired_session_says_so() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let mut creds = future_creds();
+            creds.refresh_token = None;
+            creds.expires_at = 0;
+            store::save_credentials(&config::EnvName::Prod, &creds).unwrap();
+
+            let c = cap();
+            assert_eq!(run_with(&["sites", "list", "--org", "acme"], vec![], &c), 4);
+            assert_eq!(
+                c.err.borrow().join("\n"),
+                "Your session expired. Run `authproxy login` to sign in again."
+            );
+
+            let c = tty_cap(&[Some("n")]);
+            assert_eq!(run_with(&["sites", "list", "--org", "acme"], vec![], &c), 4);
+            assert!(c.err.borrow()[0].starts_with("Your session expired."));
+            assert_eq!(c.prompts.borrow().len(), 1);
+
+            let c = tty_cap(&[]);
+            assert_eq!(run_with(&[], vec![], &c), 0);
+            assert!(c.out.borrow()[0].starts_with("Your session expired."));
+        });
+    }
+
+    #[test]
+    fn status_reports_the_session() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let c = cap();
+            assert_eq!(run_with(&["status"], vec![], &c), 4);
+            assert!(c.err.borrow().join("\n").contains("not signed in"));
+
+            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            let c = cap();
+            assert_eq!(run_with(&["status"], vec![], &c), 0);
+            let out = c.out.borrow().join("\n");
+            assert!(out.contains("Signed in to prod"));
+            assert!(!out.contains("ap_at_live"));
+
+            let c = cap();
+            assert_eq!(run_with(&["status", "--json"], vec![], &c), 0);
+            let parsed = json::parse(&c.out.borrow().join("\n")).unwrap();
+            assert_eq!(parsed.get("signedIn").and_then(Json::as_bool), Some(true));
+            assert!(c.requests.borrow().is_empty());
         });
     }
 }

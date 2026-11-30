@@ -3,7 +3,7 @@
 //! signal when the refresh token is gone or rejected.
 
 use crate::config::EnvConfig;
-use crate::error::AppError;
+use crate::error::{AppError, LoginReason};
 use crate::httpcore::Http;
 use crate::oauth;
 use crate::store::{self, Credentials};
@@ -12,15 +12,15 @@ use crate::store::{self, Credentials};
 const REFRESH_SKEW_MS: i128 = 60_000;
 
 /// Return valid credentials for an environment, refreshing the access token in
-/// place if it is expired/near-expiry. Returns an `AppError::Relogin` if there is
-/// no cached session or the refresh fails.
+/// place if it is expired/near-expiry. Returns `AppError::NeedsLogin` if there is no cached
+/// session or it can't be refreshed, and `AppError::Relogin` if the origins changed.
 pub fn get_valid_credentials(
     http: &Http,
     env: &EnvConfig,
     now_ms: i128,
 ) -> Result<Credentials, AppError> {
-    let creds = store::load_credentials(&env.name)
-        .ok_or_else(|| AppError::Relogin("Not logged in. Run `authproxy login` first.".into()))?;
+    let creds =
+        store::load_credentials(&env.name).ok_or(AppError::NeedsLogin(LoginReason::NotSignedIn))?;
 
     // SECURITY (review M1): the token is audience-bound to the origins it was
     // minted for. If the active env's origins differ from what the token was
@@ -43,11 +43,7 @@ pub fn get_valid_credentials(
 
     let refresh_token = match &creds.refresh_token {
         Some(rt) => rt.clone(),
-        None => {
-            return Err(AppError::Relogin(
-                "Your session has expired. Run `authproxy login` to sign in again.".into(),
-            ))
-        }
+        None => return Err(AppError::NeedsLogin(LoginReason::Expired)),
     };
 
     match oauth::refresh_access_token(http, env, &creds.client_id, &refresh_token) {
@@ -67,9 +63,7 @@ pub fn get_valid_credentials(
             store::save_credentials(&env.name, &updated).map_err(AppError::from)?;
             Ok(updated)
         }
-        Err(AppError::OAuth { .. }) => Err(AppError::Relogin(
-            "Your session has expired. Run `authproxy login` to sign in again.".into(),
-        )),
+        Err(AppError::OAuth { .. }) => Err(AppError::NeedsLogin(LoginReason::Expired)),
         Err(other) => Err(other),
     }
 }
