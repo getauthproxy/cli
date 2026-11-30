@@ -16,8 +16,9 @@ API operation becomes a command without a CLI release.
 Product documentation: **<https://authproxy.app/docs>**.
 
 > **Tunnels:** AuthProxy Tunnel, which puts a backend on a laptop, a LAN or a container network
-> behind AuthProxy with no inbound port, uses a separate always-on connector with its own
-> repository and container image (coming soon). This CLI does not run tunnels.
+> behind AuthProxy with no inbound port, is run by a separate program, the connector
+> (`authproxy-connector`, with its own releases and container image; repository coming soon).
+> `authproxy tunnel …` is a shortcut to it (see [below](#tunnels-the-connector-shortcut)).
 
 ## Install
 
@@ -114,10 +115,34 @@ authproxy sites create --help        # flags for one command
 | `--version` | Print the CLI version. |
 | `--staging` | Target AuthProxy's staging environment instead of production (used to develop AuthProxy itself). |
 
+### Tunnels: the connector shortcut
+
+```bash
+authproxy tunnel <args…>    # same as: authproxy-connector <args…>
+```
+
+`authproxy tunnel` runs `authproxy-connector` from your `PATH` with the same arguments; on
+Linux and macOS it replaces the `authproxy` process, on Windows it waits and returns the
+connector's exit code. If the connector is not installed, it prints how to install it and exits
+with `127`.
+
+- `tunnel` must be the first argument. It is handled before anything else, so it always wins over
+  a command generated from the manifest (the manifest's tunnel operations are under `sites`, such
+  as `authproxy sites tunnel-get`).
+- The CLI passes nothing of its own: not its session, not a token, and nothing in the arguments.
+  The connector authenticates by itself: interactively, or headless with a connector key from
+  the dashboard in `AUTHPROXY_CONNECTOR_KEY`, for example as an always-on container:
+
+  ```bash
+  docker run -d --restart unless-stopped -e AUTHPROXY_CONNECTOR_KEY=<connector key> ghcr.io/getauthproxy/connector run <org>/<slug> --to http://<service>:3000
+  ```
+- Only absolute `PATH` entries are searched, so a file in the current directory is never run.
+
 ### Exit codes
 
 `0` success · `1` generic error · `2` usage error · `3` OAuth or permission error (for example, a
-write command with a read-only token) · `4` sign in again.
+write command with a read-only token) · `4` sign in again · `127` `authproxy tunnel` could not
+find the connector (otherwise `authproxy tunnel` exits with the connector's own code).
 
 ### Files
 

@@ -4,10 +4,18 @@ use authproxy::cli::{run, Deps};
 use authproxy::clock_now_ms;
 use authproxy::httpcore::HttpRequest;
 use authproxy::tls;
+use authproxy::tunnel;
 use std::io::Write;
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+
+    // `authproxy tunnel …` hands off to the separate connector before anything else runs
+    // (no flag parsing, no config, no network), so no manifest command can shadow it.
+    if tunnel::is_tunnel_invocation(&argv) {
+        let err = |s: &str| eprintln!("{s}");
+        std::process::exit(tunnel::run(&argv[1..], &err));
+    }
 
     let out = |s: &str| {
         let mut o = std::io::stdout().lock();
