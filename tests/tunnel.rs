@@ -98,6 +98,7 @@ fn prints_install_help_and_exits_127_without_a_connector() {
         err.contains("ghcr.io/getauthproxy/connector"),
         "stderr: {err}"
     );
+    assert!(err.contains("AUTHPROXY_CONNECTOR_KEY="), "stderr: {err}");
     assert!(text(&out.stdout).is_empty());
     let _ = std::fs::remove_dir_all(empty);
 }

@@ -9,7 +9,7 @@
 //!   manifest's tunnel operations live under `sites` (`authproxy sites tunnel-get …`).
 //! - **Credentials:** the CLI adds nothing to the connector's arguments or environment. Its own
 //!   cached session is never passed on, and nothing is ever put in `argv`; the connector
-//!   authenticates on its own (for example with `AUTHPROXY_TUNNEL_KEY` in its environment).
+//!   authenticates on its own (for example with `AUTHPROXY_CONNECTOR_KEY` in its environment).
 //! - **Lookup:** only absolute `PATH` entries are searched, so an empty entry or `.` can't make
 //!   it run a file from the current directory.
 //! - **Unix:** the CLI `exec`s the connector, which replaces this process (signals and the exit
@@ -22,6 +22,10 @@ use std::process::Command;
 
 /// The connector program's name (without `.exe`).
 pub const CONNECTOR_BIN: &str = "authproxy-connector";
+
+/// The always-on connector in Docker, as the dashboard prints it (with placeholders). The key is a
+/// connector key from the dashboard, passed in the environment, never on the command line.
+pub const DOCKER_EXAMPLE: &str = "docker run -d --restart unless-stopped -e AUTHPROXY_CONNECTOR_KEY=<connector key> ghcr.io/getauthproxy/connector run <org>/<slug> --to http://<service>:3000";
 
 /// Exit code when the connector is not installed (the shell's "command not found").
 pub const EXIT_NOT_FOUND: i32 = 127;
@@ -78,7 +82,7 @@ pub fn install_help() -> String {
         String::new(),
         "Tunnels are run by the connector, a separate program. Install it with one of:".to_string(),
         "  curl -fsSL https://github.com/getauthproxy/connector/releases/latest/download/install.sh | sh".to_string(),
-        "  docker run -e AUTHPROXY_TUNNEL_KEY ghcr.io/getauthproxy/connector".to_string(),
+        format!("  {DOCKER_EXAMPLE}"),
         String::new(),
         "The connector's repository (github.com/getauthproxy/connector) is coming soon. Until it is".to_string(),
         "public, see https://authproxy.app/docs/local-backends".to_string(),
@@ -183,6 +187,8 @@ mod tests {
         let h = install_help();
         assert!(h.contains("authproxy-connector"));
         assert!(h.contains("ghcr.io/getauthproxy/connector"));
+        assert!(h.contains("-e AUTHPROXY_CONNECTOR_KEY=<connector key> "));
+        assert!(!h.contains("TUNNEL_KEY"));
         assert!(h.contains("install.sh"));
         assert!(h.contains("coming soon"));
     }

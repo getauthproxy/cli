@@ -130,8 +130,12 @@ with `127`.
   a command generated from the manifest (the manifest's tunnel operations are under `sites`, such
   as `authproxy sites tunnel-get`).
 - The CLI passes nothing of its own: not its session, not a token, and nothing in the arguments.
-  The connector authenticates by itself (for example with `AUTHPROXY_TUNNEL_KEY` in its
-  environment).
+  The connector authenticates by itself: interactively, or headless with a connector key from
+  the dashboard in `AUTHPROXY_CONNECTOR_KEY`, for example as an always-on container:
+
+  ```bash
+  docker run -d --restart unless-stopped -e AUTHPROXY_CONNECTOR_KEY=<connector key> ghcr.io/getauthproxy/connector run <org>/<slug> --to http://<service>:3000
+  ```
 - Only absolute `PATH` entries are searched, so a file in the current directory is never run.
 
 ### Exit codes
