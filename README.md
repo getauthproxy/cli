@@ -22,6 +22,16 @@ Product documentation: **<https://authproxy.app/docs>**.
 
 ## Install
 
+### Homebrew (macOS and Linux)
+
+```bash
+brew install getauthproxy/tap/authproxy
+```
+
+Upgrade with `brew upgrade authproxy`. The formula, in
+[getauthproxy/homebrew-tap](https://github.com/getauthproxy/homebrew-tap), installs the same
+release archives as the installer script below and is updated for each new release.
+
 ### Installer script
 
 Linux and macOS:
