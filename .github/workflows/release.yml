@@ -94,7 +94,7 @@ jobs:
 
       - name: Check the Linux binary is static
         if: contains(matrix.target, 'musl')
-        run: file "target/${{ matrix.target }}/release/authproxy" | tee /dev/stderr | grep -q 'statically linked'
+        run: file "target/${{ matrix.target }}/release/authproxy" | tee /dev/stderr | grep -qE 'statically linked|static-pie linked'
 
       - name: Stage the Linux binary for the image
         if: matrix.platform != ''
