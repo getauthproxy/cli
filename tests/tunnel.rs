@@ -31,8 +31,10 @@ fn dir_with_fake_connector(tag: &str) -> PathBuf {
 }
 
 /// Run `authproxy <args>` with `PATH` set to `path_dir` only, and no AuthProxy session around.
+/// Each test passes its own tag: tests run in parallel, so they must not share directories.
 fn run(path_dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
-    let config = scratch_dir("config");
+    let tag = path_dir.file_name().unwrap().to_string_lossy().into_owned();
+    let config = scratch_dir(&format!("{tag}-config"));
     let mut cmd = Command::new(BIN);
     cmd.args(args)
         .env("PATH", path_dir)
@@ -43,7 +45,9 @@ fn run(path_dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    cmd.output().unwrap()
+    let out = cmd.output().unwrap();
+    let _ = std::fs::remove_dir_all(&config);
+    out
 }
 
 fn text(b: &[u8]) -> String {
