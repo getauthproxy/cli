@@ -18,7 +18,7 @@ permissions:
 jobs:
   # fmt, clippy -D warnings, tests on Linux/macOS/Windows, MSRV, cargo-deny, static musl, secret scan.
   rust:
-    uses: getauthproxy/.github/.github/workflows/rust-ci.yml@2b00c8c69bee8a6c2f1dec88ec673083009e96c7 # v1.0.0
+    uses: getauthproxy/.github/.github/workflows/rust-ci.yml@844c124d2ec09605d3882b795877f7e6c3b89e10 # v1.0.1
     with:
       msrv: "1.85"
       static-bin: authproxy
@@ -27,7 +27,7 @@ jobs:
 
   # The release build for all five targets, as a dry run (nothing is published).
   release-dry-run:
-    uses: getauthproxy/.github/.github/workflows/rust-release-build.yml@2b00c8c69bee8a6c2f1dec88ec673083009e96c7 # v1.0.0
+    uses: getauthproxy/.github/.github/workflows/rust-release-build.yml@844c124d2ec09605d3882b795877f7e6c3b89e10 # v1.0.1
     with:
       bin: authproxy
     permissions:
