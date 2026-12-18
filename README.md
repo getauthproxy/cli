@@ -180,7 +180,7 @@ your `PATH`) until Ctrl-C. The site, its URL and its access log stay after Ctrl-
 | `--name <name>` | The project name (default: the current directory's name) |
 | `--org <org>` | The organization (default: your only one; asked in a terminal when you have several) |
 | `--to <url>` | Another local target, such as `https://localhost:8443` |
-| `--rm` | On exit, delete the site (owners and admins) or turn it off (members) |
+| `--rm` | On exit, delete the site this run created (owners and admins), else turn it off |
 | `--no-open` | Don't offer to open the URL in your browser once the tunnel is up |
 | `-- <options>` | Passed to the connector unchanged, e.g. `-- --host-header preserve` |
 
@@ -191,8 +191,10 @@ authproxy share rm <name>      # delete it (owners and admins)
 ```
 
 Like `authproxy tunnel`, `share` gives the connector no credential: the connector uses its own login or reads this
-CLI's session. While the connector runs, `authproxy` ignores Ctrl-C itself (the connector receives it and stops
-cleanly), so `--rm` still runs afterwards. `share` exits with the connector's exit code, or `127` when the connector
+CLI's session. Without `--rm` (and the browser offer), `authproxy` hands over to the connector as `authproxy tunnel`
+does. With them, the connector runs as a child: Ctrl-C, SIGTERM and SIGHUP to `authproxy` are forwarded to it, it
+stops cleanly, and `--rm` runs afterwards. `--rm` deletes only a site this run created; a site that already existed
+is turned off instead. `share list | stop | rm` act only when AuthProxy confirms the list is yours alone. `share` exits with the connector's exit code, or `127` when the connector
 is not installed (the site is shared anyway, and the exact command to run is printed).
 
 ### Tunnels: the connector shortcut

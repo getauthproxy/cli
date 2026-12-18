@@ -27,10 +27,15 @@ use std::path::{Path, PathBuf};
 pub trait ProcessHost {
     /// The connector program, from absolute `PATH` entries.
     fn find_connector(&self) -> Option<PathBuf>;
-    /// Start the connector with these arguments, sharing this terminal.
+    /// Hand this process over to the connector (Unix `exec`; Windows: run it and return its exit code), as
+    /// `authproxy tunnel` does. Used when nothing has to run after the connector: signals are then the connector's own.
+    fn exec(&self, program: &Path, args: &[String]) -> i32;
+    /// Start the connector as a child, sharing this terminal. On Unix it gets its own process group, so the terminal's
+    /// Ctrl-C reaches only this process, which forwards it (`supervise`): exactly one signal per keypress.
     fn start(&self, program: &Path, args: &[String]) -> std::io::Result<Box<dyn RunningChild>>;
-    /// Keep this process alive through Ctrl-C from now on (the child still gets it).
-    fn ignore_interrupts(&self);
+    /// From now on, Ctrl-C, SIGTERM and SIGHUP to this process are forwarded to the child `pid` as SIGTERM (the
+    /// connector stops cleanly), and this process stays alive to run what comes after (`--rm`).
+    fn supervise(&self, pid: u32);
     /// Open an https URL in the default browser. False when that isn't possible.
     fn open_url(&self, url: &str) -> bool;
     /// The current directory's name (the default project name).
@@ -39,6 +44,8 @@ pub trait ProcessHost {
 
 /// A running connector.
 pub trait RunningChild {
+    /// The child's process id.
+    fn id(&self) -> u32;
     /// The exit code once it has exited, else `None`.
     fn try_wait(&mut self) -> std::io::Result<Option<i32>>;
     /// Wait for it and return its exit code.
@@ -62,7 +69,8 @@ const SHARE_FLAGS: &[&str] = &[
     "org",
     "to",
     "rm",
-    "no-open",
+    // `--no-open` arrives as `open=false` (the parser's `--no-X` rule).
+    "open",
     // Global flags, read by `cli::run`.
     "staging",
     "json",
@@ -87,7 +95,17 @@ pub fn run(
         Some(i) => (&argv[..i], argv[i + 1..].to_vec()),
         None => (argv, Vec::new()),
     };
-    let parsed = args::parse_args(head);
+    // `share`'s switches never take a value: the generic parser would make `--reset-allow alice@x.com` swallow the
+    // address. Written as `--x=true`, the next word stays an argument.
+    let head: Vec<String> = head
+        .iter()
+        .map(|a| match a.as_str() {
+            "--rm" | "--reset-allow" | "--open" => format!("{a}=true"),
+            "--no-open" => "--open=false".to_string(),
+            _ => a.clone(),
+        })
+        .collect();
+    let parsed = args::parse_args(&head);
     if let Some(bad) = parsed.flags.names().find(|n| !SHARE_FLAGS.contains(n)) {
         return Err(AppError::Usage(format!(
             "unknown flag --{bad} for `authproxy share` (connector options go after `--`)"
@@ -210,8 +228,11 @@ pub fn who_line(owner: &str, allow: Option<&Json>) -> String {
     };
     let mut parts = vec![format!("you ({})", sanitize(owner))];
     for e in allow.get("emails").and_then(Json::as_array).unwrap_or(&[]) {
-        if let Some(e) = e.as_str().filter(|e| *e != owner) {
-            parts.push(sanitize(e));
+        match e.as_str() {
+            // Set in the dashboard: the share can't add it, but it must not read as a person.
+            Some("*") => parts.push("anyone signed in".to_string()),
+            Some(e) if e != owner => parts.push(sanitize(e)),
+            _ => {}
         }
     }
     for dom in allow.get("domains").and_then(Json::as_array).unwrap_or(&[]) {
@@ -416,7 +437,10 @@ fn cmd_share(
         ));
         return Ok(EXIT_NOT_FOUND);
     };
-    let open = !args::has_flag(flags, "no-open")
+    let no_open = flags
+        .get("open")
+        .is_some_and(|v| v.iter().any(|x| x == "false"));
+    let open = !no_open
         && d.interactive
         && !json
         && safe_site_url(&site_url)
@@ -427,11 +451,16 @@ fn cmd_share(
         (d.out)("  Ctrl-C stops the tunnel; the URL stays yours.");
     }
 
-    d.host.ignore_interrupts();
+    let rm = args::has_flag(flags, "rm");
+    if !rm && !open {
+        // Nothing to do after the connector: hand over to it, as `authproxy tunnel` does (its own signals, no handler).
+        return Ok(d.host.exec(&connector, &cargs));
+    }
     let mut child = d
         .host
         .start(&connector, &cargs)
         .map_err(|e| AppError::Generic(format!("could not run {}: {e}", connector.display())))?;
+    d.host.supervise(child.id());
     if open {
         wait_then_open(env, &org, &slug, &site_url, bearer, http, d, child.as_mut());
     }
@@ -439,12 +468,30 @@ fn cmd_share(
         .wait()
         .map_err(|e| AppError::Generic(format!("the connector: {e}")))?;
 
-    if args::has_flag(flags, "rm") {
+    if rm {
         let name_for_confirm = site
             .and_then(|s| s.get_str("name"))
             .unwrap_or(&slug)
             .to_string();
-        if let Err(e) = remove_or_disable(env, &org, &slug, &name_for_confirm, bearer, http, d) {
+        // Delete only a site this run created; a reused one (yours from an earlier share, or a tunnel site made in the
+        // dashboard) is turned off instead, never deleted behind your back.
+        let created = body.get("created").and_then(Json::as_bool) == Some(true);
+        let done = if created {
+            remove_or_disable(env, &org, &slug, &name_for_confirm, bearer, http, d)
+        } else {
+            let base = format!(
+                "{}/api/{}/sites/{}",
+                env.api_base,
+                encode_uri_component(&org),
+                encode_uri_component(&slug)
+            );
+            disable(&base, &slug, bearer, http, d).map(|()| {
+                (d.out)(
+                    "  (It existed before this run, so --rm turned it off instead of deleting it.)",
+                )
+            })
+        };
+        if let Err(e) = done {
             (d.err)(&format!("error: {}", error_text(&e)));
             return Ok(if code == 0 { 1 } else { code });
         }
@@ -574,6 +621,17 @@ fn my_shares(env: &EnvConfig, org: &str, bearer: &str, http: &Http) -> Result<Ve
     if status != 200 {
         return Err(api_err(status, &body, "listing your shares"));
     }
+    // An older dashboard ignores `mine` and lists every site of the org: never act on that (a teammate's `demo`).
+    let filtered = body
+        .get("filters")
+        .and_then(|f| f.get("mine"))
+        .and_then(Json::as_bool)
+        == Some(true);
+    if !filtered {
+        return Err(AppError::Generic(
+            "This AuthProxy can't list only your sites yet, so `share list | stop | rm` won't act. Use the dashboard.".into(),
+        ));
+    }
     Ok(body
         .get("sites")
         .and_then(Json::as_array)
@@ -647,11 +705,32 @@ fn cmd_stop(
     let org = pick_org(env, flags, bearer, http, d)?;
     let shares = my_shares(env, &org, bearer, http)?;
     let wanted = which.to_ascii_lowercase();
-    let found = shares.iter().find(|s| {
-        s.get_str("slug") == Some(which.as_str())
-            || s.get_str("name")
+    // An exact slug wins; else the name, case-insensitive, and only when it names one share.
+    let by_name: Vec<&Json> = shares
+        .iter()
+        .filter(|s| {
+            s.get_str("name")
                 .is_some_and(|n| n.to_ascii_lowercase() == wanted)
-    });
+        })
+        .collect();
+    let found = match shares
+        .iter()
+        .find(|s| s.get_str("slug") == Some(which.as_str()))
+    {
+        Some(s) => Some(s),
+        None if by_name.len() > 1 => {
+            let slugs: Vec<String> = by_name
+                .iter()
+                .filter_map(|s| s.get_str("slug").map(sanitize))
+                .collect();
+            return Err(AppError::Usage(format!(
+                "Several shares are named {}: use the slug ({}).",
+                sanitize(which),
+                slugs.join(", ")
+            )));
+        }
+        None => by_name.first().copied(),
+    };
     let Some(site) = found else {
         return Err(AppError::Generic(format!(
             "You have no share named {} in {} (see `authproxy share list`).",
@@ -705,6 +784,9 @@ pub struct SystemHost;
 struct SystemChild(std::process::Child);
 
 impl RunningChild for SystemChild {
+    fn id(&self) -> u32 {
+        self.0.id()
+    }
     fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
         Ok(self.0.try_wait()?.map(|s| s.code().unwrap_or(1)))
     }
@@ -721,18 +803,41 @@ impl ProcessHost for SystemHost {
         )
     }
 
-    fn start(&self, program: &Path, args: &[String]) -> std::io::Result<Box<dyn RunningChild>> {
-        Ok(Box::new(SystemChild(
-            std::process::Command::new(program).args(args).spawn()?,
-        )))
+    fn exec(&self, program: &Path, args: &[String]) -> i32 {
+        tunnel::run_connector(program, args, &|m| eprintln!("{m}"))
     }
 
-    fn ignore_interrupts(&self) {
-        // SIGINT only (not SIGTERM: `kill` of this process must still stop it). A no-op handler: the connector, in the
-        // same process group, gets the same Ctrl-C and stops cleanly; this process then runs `--rm`.
+    fn start(&self, program: &Path, args: &[String]) -> std::io::Result<Box<dyn RunningChild>> {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Its own process group: the terminal's Ctrl-C reaches only us; `supervise` forwards it once.
+            cmd.process_group(0);
+        }
+        Ok(Box::new(SystemChild(cmd.spawn()?)))
+    }
+
+    fn supervise(&self, pid: u32) {
+        // Ctrl-C, SIGTERM and SIGHUP (the `termination` feature) → SIGTERM to the connector, which stops cleanly; this
+        // process lives on to run `--rm`. A second Ctrl-C forwards a second SIGTERM (the connector then stops at once).
+        // On Windows the console delivers Ctrl-C to the child itself; the handler only keeps this process alive.
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            let _ = ctrlc::set_handler(|| {});
+            let _ = ctrlc::set_handler(move || {
+                #[cfg(unix)]
+                {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+                #[cfg(not(unix))]
+                let _ = pid;
+            });
         });
     }
 
@@ -844,6 +949,11 @@ mod tests {
             "you (me@x.com), a@b.com, anyone @team.com"
         );
         assert!(who_line("me@x.com", Some(&Json::Null)).contains("access policies"));
+        let star = crate::json::parse(r#"{"emails":["me@x.com","*"],"domains":[]}"#).unwrap();
+        assert_eq!(
+            who_line("me@x.com", Some(&star)),
+            "you (me@x.com), anyone signed in"
+        );
         assert!(who_line("me@x.com", None).contains("access policies"));
     }
 }

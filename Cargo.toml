@@ -27,9 +27,10 @@ publish = false
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Mozilla's CA root set, compiled into the binary — no system trust store needed.
 webpki-roots = "0.26"
-# Ctrl-C while `authproxy share` runs the connector: this process must outlive it to run `--rm`. std has no signal
-# handling and our code forbids `unsafe`; the connector uses the same crate (SIGINT only here: no `termination`).
-ctrlc = "3.5"
+# Signals while `authproxy share` supervises the connector (only with `--rm` or the browser offer): this process must
+# outlive it to run `--rm`, and forwards Ctrl-C / SIGTERM / SIGHUP to it. std has no signal handling and our code
+# forbids `unsafe`; the connector uses the same crate and feature.
+ctrlc = { version = "3.5", features = ["termination"] }
 
 # Our own code forbids `unsafe` (the TLS crates use it internally; that's theirs).
 [lints.rust]

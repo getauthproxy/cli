@@ -104,7 +104,7 @@ pub fn run(args: &[String], err: &dyn Fn(&str)) -> i32 {
 }
 
 #[cfg(unix)]
-fn run_connector(connector: &Path, args: &[String], err: &dyn Fn(&str)) -> i32 {
+pub(crate) fn run_connector(connector: &Path, args: &[String], err: &dyn Fn(&str)) -> i32 {
     use std::os::unix::process::CommandExt;
     // `exec` only returns on failure.
     let e = Command::new(connector).args(args).exec();
@@ -116,7 +116,7 @@ fn run_connector(connector: &Path, args: &[String], err: &dyn Fn(&str)) -> i32 {
 }
 
 #[cfg(not(unix))]
-fn run_connector(connector: &Path, args: &[String], err: &dyn Fn(&str)) -> i32 {
+pub(crate) fn run_connector(connector: &Path, args: &[String], err: &dyn Fn(&str)) -> i32 {
     match Command::new(connector).args(args).status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(e) => {
