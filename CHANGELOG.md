@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `authproxy share <port>`: share an app on this machine with named people behind a sign-in (`--allow`, `--reset-allow`, `--name`, `--org`, `--to`, `--rm`, `--no-open`), plus `share list`, `share stop` and `share rm`. Runs the connector as a child process. New dependency: `ctrlc` (SIGINT only), so `--rm` runs after Ctrl-C.
+
 ## [0.3.0](https://github.com/getauthproxy/cli/compare/v0.2.0...v0.3.0) - 2026-11-30
 
 ### Added
