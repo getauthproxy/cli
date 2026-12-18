@@ -30,12 +30,14 @@ pub trait ProcessHost {
     /// Hand this process over to the connector (Unix `exec`; Windows: run it and return its exit code), as
     /// `authproxy tunnel` does. Used when nothing has to run after the connector: signals are then the connector's own.
     fn exec(&self, program: &Path, args: &[String]) -> i32;
+    /// Take over Ctrl-C, SIGTERM and SIGHUP for this process, BEFORE the child exists: while a child runs, each signal
+    /// is forwarded to it once (as SIGTERM, from the thread that owns it); with no child running (before the spawn, or
+    /// during `--rm` after it was reaped) a signal exits this process with status 130. An error means signals can't
+    /// be watched: nothing is spawned then, so no connector is ever left detached.
+    fn watch_signals(&self) -> Result<(), String>;
     /// Start the connector as a child, sharing this terminal. On Unix it gets its own process group, so the terminal's
-    /// Ctrl-C reaches only this process, which forwards it (`supervise`): exactly one signal per keypress.
+    /// Ctrl-C reaches only this process, which forwards it: exactly one signal per keypress.
     fn start(&self, program: &Path, args: &[String]) -> std::io::Result<Box<dyn RunningChild>>;
-    /// From now on, Ctrl-C, SIGTERM and SIGHUP to this process are forwarded to the child `pid` as SIGTERM (the
-    /// connector stops cleanly), and this process stays alive to run what comes after (`--rm`).
-    fn supervise(&self, pid: u32);
     /// Open an https URL in the default browser. False when that isn't possible.
     fn open_url(&self, url: &str) -> bool;
     /// The current directory's name (the default project name).
@@ -44,8 +46,6 @@ pub trait ProcessHost {
 
 /// A running connector.
 pub trait RunningChild {
-    /// The child's process id.
-    fn id(&self) -> u32;
     /// The exit code once it has exited, else `None`.
     fn try_wait(&mut self) -> std::io::Result<Option<i32>>;
     /// Wait for it and return its exit code.
@@ -447,20 +447,28 @@ fn cmd_share(
         && (d.prompt)("Open it in your browser once the tunnel is up? [Y/n] ")
             .map(|a| matches!(a.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes"))
             .unwrap_or(false);
+    let rm = args::has_flag(flags, "rm");
     if !json {
-        (d.out)("  Ctrl-C stops the tunnel; the URL stays yours.");
+        (d.out)(if rm {
+            "  Ctrl-C stops the tunnel; then --rm removes the share."
+        } else {
+            "  Ctrl-C stops the tunnel; the URL stays yours."
+        });
     }
 
-    let rm = args::has_flag(flags, "rm");
     if !rm && !open {
         // Nothing to do after the connector: hand over to it, as `authproxy tunnel` does (its own signals, no handler).
         return Ok(d.host.exec(&connector, &cargs));
     }
+    d.host.watch_signals().map_err(|e| {
+        AppError::Generic(format!(
+            "can't watch for Ctrl-C here ({e}), so --rm couldn't run after the tunnel. Run without --rm."
+        ))
+    })?;
     let mut child = d
         .host
         .start(&connector, &cargs)
         .map_err(|e| AppError::Generic(format!("could not run {}: {e}", connector.display())))?;
-    d.host.supervise(child.id());
     if open {
         wait_then_open(env, &org, &slug, &site_url, bearer, http, d, child.as_mut());
     }
@@ -778,20 +786,126 @@ fn cmd_stop(
 // The real process host
 // --------------------------------------------------------------------------
 
+/// What a signal does, decided under the lock that also guards the child's reaping (no PID reuse: a signal is only ever
+/// forwarded by the thread that owns the child, before it has been reaped).
+#[derive(Debug, Default)]
+pub struct SignalState {
+    /// A child is running and not yet reaped.
+    active: bool,
+    /// Signals received for it and not forwarded yet.
+    pending: u32,
+}
+
+/// The handler's decision.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OnSignal {
+    /// Counted; the owner forwards it.
+    Forward,
+    /// No child: exit now, 128 + SIGINT.
+    Exit,
+}
+
+impl SignalState {
+    pub fn on_signal(&mut self) -> OnSignal {
+        if self.active {
+            self.pending += 1;
+            OnSignal::Forward
+        } else {
+            OnSignal::Exit
+        }
+    }
+    pub fn take_pending(&mut self) -> u32 {
+        std::mem::take(&mut self.pending)
+    }
+    pub fn set_active(&mut self, active: bool) {
+        self.active = active;
+        if !active {
+            self.pending = 0;
+        }
+    }
+}
+
+static SIGNALS: std::sync::Mutex<SignalState> = std::sync::Mutex::new(SignalState {
+    active: false,
+    pending: 0,
+});
+
+fn signals() -> std::sync::MutexGuard<'static, SignalState> {
+    SIGNALS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The exit status as a shell reports it: the code, or 128 + the signal that killed the process.
+pub fn exit_code_of(status: std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return 128 + sig;
+        }
+    }
+    1
+}
+
 /// Processes, the browser and the working directory, for real.
 pub struct SystemHost;
 
-struct SystemChild(std::process::Child);
+struct SystemChild {
+    child: std::process::Child,
+    /// `kill` from absolute `PATH` entries only (a `kill` in the current directory is never run).
+    kill: Option<PathBuf>,
+}
+
+impl SystemChild {
+    /// Reap under the lock, or forward what the handler counted.
+    fn poll(&mut self) -> std::io::Result<Option<i32>> {
+        let mut st = signals();
+        if let Some(status) = self.child.try_wait()? {
+            st.set_active(false);
+            return Ok(Some(exit_code_of(status)));
+        }
+        let n = st.take_pending();
+        for _ in 0..n {
+            self.forward();
+        }
+        Ok(None)
+    }
+
+    /// SIGTERM to the connector (it stops cleanly; a second one stops it at once). Without a `kill` program, the
+    /// child is killed outright rather than left running. On Windows the console delivers Ctrl-C and close events to
+    /// the child itself, so nothing is forwarded.
+    fn forward(&mut self) {
+        #[cfg(unix)]
+        {
+            let sent = self.kill.as_ref().is_some_and(|kill| {
+                std::process::Command::new(kill)
+                    .args(["-TERM", &self.child.id().to_string()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            });
+            if !sent {
+                let _ = self.child.kill();
+            }
+        }
+    }
+}
 
 impl RunningChild for SystemChild {
-    fn id(&self) -> u32 {
-        self.0.id()
-    }
     fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
-        Ok(self.0.try_wait()?.map(|s| s.code().unwrap_or(1)))
+        self.poll()
     }
     fn wait(&mut self) -> std::io::Result<i32> {
-        Ok(self.0.wait()?.code().unwrap_or(1))
+        loop {
+            if let Some(code) = self.poll()? {
+                return Ok(code);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 }
 
@@ -807,38 +921,36 @@ impl ProcessHost for SystemHost {
         tunnel::run_connector(program, args, &|m| eprintln!("{m}"))
     }
 
+    fn watch_signals(&self) -> Result<(), String> {
+        // Ctrl-C, SIGTERM and SIGHUP (the `termination` feature).
+        ctrlc::set_handler(|| {
+            if signals().on_signal() == OnSignal::Exit {
+                std::process::exit(130);
+            }
+        })
+        .map_err(|e| e.to_string())
+    }
+
     fn start(&self, program: &Path, args: &[String]) -> std::io::Result<Box<dyn RunningChild>> {
         let mut cmd = std::process::Command::new(program);
         cmd.args(args);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            // Its own process group: the terminal's Ctrl-C reaches only us; `supervise` forwards it once.
+            // Its own process group: the terminal's Ctrl-C reaches only us, and we forward it once.
             cmd.process_group(0);
         }
-        Ok(Box::new(SystemChild(cmd.spawn()?)))
-    }
-
-    fn supervise(&self, pid: u32) {
-        // Ctrl-C, SIGTERM and SIGHUP (the `termination` feature) → SIGTERM to the connector, which stops cleanly; this
-        // process lives on to run `--rm`. A second Ctrl-C forwards a second SIGTERM (the connector then stops at once).
-        // On Windows the console delivers Ctrl-C to the child itself; the handler only keeps this process alive.
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            let _ = ctrlc::set_handler(move || {
-                #[cfg(unix)]
-                {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-TERM", &pid.to_string()])
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status();
-                }
-                #[cfg(not(unix))]
-                let _ = pid;
-            });
-        });
+        let kill = tunnel::find_program_in_path(
+            "kill",
+            std::env::var_os("PATH").as_deref(),
+            &tunnel::is_runnable_file,
+        );
+        // Spawned under the lock: a signal arriving meanwhile waits, then is forwarded (never lost, never orphaning).
+        let mut st = signals();
+        let child = cmd.spawn()?;
+        st.set_active(true);
+        drop(st);
+        Ok(Box::new(SystemChild { child, kill }))
     }
 
     fn open_url(&self, url: &str) -> bool {
@@ -876,6 +988,32 @@ impl ProcessHost for SystemHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signals_forward_while_a_child_runs_and_exit_otherwise() {
+        let mut st = SignalState::default();
+        // Before the spawn (and after the reap): exit.
+        assert_eq!(st.on_signal(), OnSignal::Exit);
+        st.set_active(true);
+        assert_eq!(st.on_signal(), OnSignal::Forward);
+        assert_eq!(st.on_signal(), OnSignal::Forward);
+        assert_eq!(st.take_pending(), 2);
+        assert_eq!(st.take_pending(), 0);
+        st.on_signal();
+        // Reaped: what was pending is dropped, never sent to a PID that may be reused; the next signal exits.
+        st.set_active(false);
+        assert_eq!(st.take_pending(), 0);
+        assert_eq!(st.on_signal(), OnSignal::Exit);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_codes_follow_the_shell() {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(exit_code_of(std::process::ExitStatus::from_raw(3 << 8)), 3);
+        assert_eq!(exit_code_of(std::process::ExitStatus::from_raw(15)), 143);
+        assert_eq!(exit_code_of(std::process::ExitStatus::from_raw(9)), 137);
+    }
 
     #[test]
     fn targets() {

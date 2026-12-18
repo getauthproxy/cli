@@ -753,9 +753,10 @@ mod tests {
         pub exit_code: i32,
         pub started: RefCell<Vec<Vec<String>>>,
         pub opened: RefCell<Vec<String>>,
-        /// Order of events: "exec", "start", "supervise:<pid>".
+        /// Order of events: "exec", "watch", "start".
         pub events: RefCell<Vec<&'static str>>,
         pub cwd: Option<String>,
+        pub watch_fails: bool,
     }
 
     impl FakeHost {
@@ -769,6 +770,7 @@ mod tests {
                 opened: RefCell::new(vec![]),
                 events: RefCell::new(vec![]),
                 cwd: Some("myapp".into()),
+                watch_fails: false,
             }
         }
     }
@@ -778,9 +780,6 @@ mod tests {
     }
 
     impl crate::share::RunningChild for FakeChild {
-        fn id(&self) -> u32 {
-            4242
-        }
         fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
             Ok(None)
         }
@@ -809,9 +808,13 @@ mod tests {
             self.started.borrow_mut().push(args.to_vec());
             self.exit_code
         }
-        fn supervise(&self, pid: u32) {
-            assert_eq!(pid, 4242);
-            self.events.borrow_mut().push("supervise:4242");
+        fn watch_signals(&self) -> Result<(), String> {
+            self.events.borrow_mut().push("watch");
+            if self.watch_fails {
+                Err("no handler".into())
+            } else {
+                Ok(())
+            }
         }
         fn open_url(&self, url: &str) -> bool {
             self.opened.borrow_mut().push(url.to_string());
@@ -1814,8 +1817,8 @@ mod tests {
                 &c,
             );
             assert_eq!(code, 0, "{:?}", c.err.borrow());
-            // A child it supervises (signals forwarded), so `--rm` runs after it.
-            assert_eq!(*c.host.events.borrow(), vec!["start", "supervise:4242"]);
+            // Signals watched BEFORE the child exists, then the child; `--rm` runs after it.
+            assert_eq!(*c.host.events.borrow(), vec!["watch", "start"]);
             let reqs = c.requests.borrow();
             let del = reqs.iter().find(|r| r.method == "DELETE").unwrap();
             assert_eq!(
@@ -1993,7 +1996,7 @@ mod tests {
                 *c.host.opened.borrow(),
                 vec!["https://myapp-x7k.on.authproxy.app".to_string()]
             );
-            assert_eq!(*c.host.events.borrow(), vec!["start", "supervise:4242"]);
+            assert_eq!(*c.host.events.borrow(), vec!["watch", "start"]);
             // --no-open: not even asked, and it works (review B2: it used to exit 2 on "unknown flag --open").
             let c2 = tty_cap(&[]);
             assert_eq!(
@@ -2295,6 +2298,45 @@ mod tests {
             );
             assert!(c2.err.borrow().join("\n").contains("demo, demo-k3x9"));
             assert!(!c2.requests.borrow().iter().any(|r| r.method == "POST"));
+        });
+    }
+
+    #[test]
+    fn share_rm_refuses_to_start_when_signals_cant_be_watched() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let mut c = cap();
+            c.host.watch_fails = true;
+            let code = run_with(&["share", "3000", "--rm"], vec![one_org(), share_ok()], &c);
+            assert_eq!(code, 1);
+            assert_eq!(*c.host.events.borrow(), vec!["watch"]); // never started: nothing left detached
+            assert!(c.err.borrow().join("\n").contains("Run without --rm"));
+        });
+    }
+
+    #[test]
+    fn share_rm_says_what_ctrl_c_does() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            run_with(
+                &["share", "3000", "--rm"],
+                vec![
+                    one_org(),
+                    share_ok(),
+                    (
+                        "DELETE https://dash.authproxy.app/api/acme/sites/myapp",
+                        200,
+                        "{}".into(),
+                    ),
+                ],
+                &c,
+            );
+            let out = c.out.borrow().join("\n");
+            assert!(out.contains("then --rm removes the share"));
+            assert!(!out.contains("the URL stays yours"));
         });
     }
 }

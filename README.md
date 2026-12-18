@@ -192,8 +192,8 @@ authproxy share rm <name>      # delete it (owners and admins)
 
 Like `authproxy tunnel`, `share` gives the connector no credential: the connector uses its own login or reads this
 CLI's session. Without `--rm` (and the browser offer), `authproxy` hands over to the connector as `authproxy tunnel`
-does. With them, the connector runs as a child: Ctrl-C, SIGTERM and SIGHUP to `authproxy` are forwarded to it, it
-stops cleanly, and `--rm` runs afterwards. `--rm` deletes only a site this run created; a site that already existed
+does. With them, the connector runs as a child: Ctrl-C, SIGTERM and SIGHUP to `authproxy` are forwarded to it once each, it
+stops cleanly, and `--rm` runs afterwards (a Ctrl-C during `--rm` stops `authproxy` with status 130). `--rm` deletes only a site this run created; a site that already existed
 is turned off instead. `share list | stop | rm` act only when AuthProxy confirms the list is yours alone. `share` exits with the connector's exit code, or `127` when the connector
 is not installed (the site is shared anyway, and the exact command to run is printed).
 
