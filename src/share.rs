@@ -553,7 +553,7 @@ fn disable(
         return Err(api_err(status, &res, &format!("turning off {slug}")));
     }
     (d.out)(&format!(
-        "Turned off {}: the URL answers \"turned off\" until you share it again.",
+        "Turned off {}: the URL answers \"not found\" until you share it again.",
         sanitize(slug)
     ));
     Ok(())
