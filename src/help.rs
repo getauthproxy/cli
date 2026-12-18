@@ -70,13 +70,36 @@ pub const BUILTINS: &[Builtin] = &[
                Revokes the saved tokens and deletes them from this computer.",
     },
     Builtin {
+        name: "share",
+        summary: "Share an app on this machine with named people, behind a sign-in",
+        section: Section::GetStarted,
+        help: "Usage: authproxy share <port> [--allow <emails,@domains>] [flags] [-- <connector options>]\n       \
+               authproxy share list | stop <name> | rm <name>\n\n\
+               Serves http://localhost:<port> at a stable https URL that only you can open, plus the people\n\
+               and domains you allow. The site is named after this directory and stays after Ctrl-C.\n\
+               Needs the connector (authproxy-connector) on your PATH.\n\n\
+               Flags\n  \
+               --allow <list>   Emails and @domains to add (comma-separated, repeatable). `*` and public\n                   \
+               mail domains (@gmail.com) are refused: name the people.\n  \
+               --reset-allow    The list becomes you + this run's --allow.\n  \
+               --name <name>    The project name (default: this directory's name).\n  \
+               --org <org>      The organization (default: your only one).\n  \
+               --to <url>       Another local target, e.g. https://localhost:8443.\n  \
+               --rm             On exit, delete the site (owners, admins) or turn it off (members).\n  \
+               --no-open        Don't offer to open the browser.\n\n\
+               authproxy share list         Your shares in the organization.\n\
+               authproxy share stop <name>  Turn a share off (nothing is deleted).\n\
+               authproxy share rm <name>    Delete it (owners and admins).",
+    },
+    Builtin {
         name: "tunnel",
         summary: "Run the AuthProxy connector (authproxy-connector)",
         section: Section::Other,
         help: "Usage: authproxy tunnel <args...>\n\n\
                Runs authproxy-connector from your PATH with the same arguments, for example\n\
                `authproxy tunnel run <org>/<slug> --to http://localhost:3000`.\n\
-               Run `authproxy tunnel --help` for the connector's own help.",
+               Run `authproxy tunnel --help` for the connector's own help.\n\
+               To share a local app with named people, see `authproxy share`.",
     },
     Builtin {
         name: "help",

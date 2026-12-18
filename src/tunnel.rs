@@ -35,6 +35,7 @@ pub fn is_tunnel_invocation(argv: &[String]) -> bool {
     argv.first().map(String::as_str) == Some("tunnel")
 }
 
+#[cfg(test)]
 fn connector_file_name() -> String {
     if cfg!(windows) {
         format!("{CONNECTOR_BIN}.exe")
@@ -49,7 +50,20 @@ pub fn find_in_path(
     path_var: Option<&OsStr>,
     is_runnable: &dyn Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
-    let name = connector_file_name();
+    find_program_in_path(CONNECTOR_BIN, path_var, is_runnable)
+}
+
+/// Find any program (`kill` for `authproxy share`) the same way: absolute `PATH` entries only, `.exe` on Windows.
+pub fn find_program_in_path(
+    program: &str,
+    path_var: Option<&OsStr>,
+    is_runnable: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        format!("{program}.exe")
+    } else {
+        program.to_string()
+    };
     std::env::split_paths(path_var?)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(&name))
@@ -104,7 +118,7 @@ pub fn run(args: &[String], err: &dyn Fn(&str)) -> i32 {
 }
 
 #[cfg(unix)]
-fn run_connector(connector: &Path, args: &[String], err: &dyn Fn(&str)) -> i32 {
+pub(crate) fn run_connector(connector: &Path, args: &[String], err: &dyn Fn(&str)) -> i32 {
     use std::os::unix::process::CommandExt;
     // `exec` only returns on failure.
     let e = Command::new(connector).args(args).exec();
@@ -116,7 +130,7 @@ fn run_connector(connector: &Path, args: &[String], err: &dyn Fn(&str)) -> i32 {
 }
 
 #[cfg(not(unix))]
-fn run_connector(connector: &Path, args: &[String], err: &dyn Fn(&str)) -> i32 {
+pub(crate) fn run_connector(connector: &Path, args: &[String], err: &dyn Fn(&str)) -> i32 {
     match Command::new(connector).args(args).status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(e) => {
@@ -174,6 +188,23 @@ mod tests {
         assert_eq!(find_in_path(Some(&path), &|_| true), None);
         assert_eq!(find_in_path(Some(OsStr::new("")), &|_| true), None);
         assert_eq!(find_in_path(None, &|_| true), None);
+    }
+
+    #[test]
+    fn any_program_is_found_from_absolute_entries_only() {
+        let mut path = OsString::from(".");
+        path.push(if cfg!(windows) { ";" } else { ":" });
+        path.push(abs("ap-k"));
+        let want = abs("ap-k").join(if cfg!(windows) { "kill.exe" } else { "kill" });
+        // A `kill` in `.` is never chosen, even if "runnable".
+        assert_eq!(
+            find_program_in_path("kill", Some(&path), &|_| true),
+            Some(want)
+        );
+        assert_eq!(
+            find_program_in_path("kill", Some(OsStr::new(".")), &|_| true),
+            None
+        );
     }
 
     #[test]

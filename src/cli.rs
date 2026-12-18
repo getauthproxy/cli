@@ -1,6 +1,6 @@
 //! CLI entry logic.
 //!
-//! Built-in commands: `login`, `status`, `logout`, `help`, `version` (plus the `tunnel`
+//! Built-in commands: `login`, `status`, `logout`, `share` (ADR-063, `share.rs`), `help`, `version` (plus the `tunnel`
 //! shortcut, handled in `main` before this runs: see `tunnel.rs`). Everything else is
 //! generated at runtime from the deployed `/api/_manifest`, so the command set never drifts
 //! from the API: `authproxy <group> <command> [flags]`, for example `authproxy sites list`.
@@ -17,6 +17,7 @@ use crate::manifest::{self, Command};
 use crate::oauth::{self, PollHooks};
 use crate::output::{self, sanitize};
 use crate::session;
+use crate::share::{self, ProcessHost, ShareDeps};
 use crate::store::{self, Credentials};
 use crate::term::Term;
 
@@ -37,6 +38,8 @@ pub struct Deps<'a> {
     pub prompt: &'a dyn Fn(&str) -> Option<String>,
     /// What the terminal can do (prompts, style, width).
     pub term: Term,
+    /// Processes, the browser and the working directory (`authproxy share`).
+    pub host: &'a dyn ProcessHost,
 }
 
 /// Parse the CLI args and run. Returns a process exit code (0 = success).
@@ -95,6 +98,7 @@ pub fn run(argv: &[String], deps: &Deps) -> i32 {
         Some("login") => cmd_login(&env, flags, &http, deps),
         Some("logout") => cmd_logout(&env, &http, deps),
         Some("status") => cmd_status(&env, json, deps),
+        Some("share") => cmd_share(&env, &argv, &http, deps),
         Some("version") => {
             (deps.out)(&version_string());
             Ok(0)
@@ -154,6 +158,23 @@ fn ensure_session(env: &EnvConfig, http: &Http, deps: &Deps) -> Result<Credentia
         }
         other => other,
     }
+}
+
+// --------------------------------------------------------------------------
+// share (ADR-063)
+// --------------------------------------------------------------------------
+
+fn cmd_share(env: &EnvConfig, argv: &[String], http: &Http, deps: &Deps) -> Result<i32, AppError> {
+    let creds = ensure_session(env, http, deps)?;
+    let sd = ShareDeps {
+        out: deps.out,
+        err: deps.err,
+        sleep: deps.sleep,
+        prompt: deps.prompt,
+        interactive: deps.term.interactive,
+        host: deps.host,
+    };
+    share::run(env, argv, &creds.access_token, http, &sd)
 }
 
 // --------------------------------------------------------------------------
@@ -723,6 +744,85 @@ mod tests {
         prompts: RefCell<Vec<String>>,
         answers: RefCell<Vec<Option<String>>>,
         term: std::cell::Cell<Term>,
+        host: FakeHost,
+    }
+
+    /// `authproxy share`'s process host, recorded: no process ever runs in tests.
+    pub(crate) struct FakeHost {
+        pub connector: Option<std::path::PathBuf>,
+        pub exit_code: i32,
+        pub started: RefCell<Vec<Vec<String>>>,
+        pub opened: RefCell<Vec<String>>,
+        /// Order of events: "exec", "watch", "start".
+        pub events: RefCell<Vec<&'static str>>,
+        pub cwd: Option<String>,
+        pub watch_fails: bool,
+    }
+
+    impl FakeHost {
+        fn new() -> FakeHost {
+            FakeHost {
+                connector: Some(std::path::PathBuf::from(
+                    "/usr/local/bin/authproxy-connector",
+                )),
+                exit_code: 0,
+                started: RefCell::new(vec![]),
+                opened: RefCell::new(vec![]),
+                events: RefCell::new(vec![]),
+                cwd: Some("myapp".into()),
+                watch_fails: false,
+            }
+        }
+    }
+
+    struct FakeChild {
+        code: i32,
+    }
+
+    impl crate::share::RunningChild for FakeChild {
+        fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
+            Ok(None)
+        }
+        fn wait(&mut self) -> std::io::Result<i32> {
+            Ok(self.code)
+        }
+    }
+
+    impl ProcessHost for FakeHost {
+        fn find_connector(&self) -> Option<std::path::PathBuf> {
+            self.connector.clone()
+        }
+        fn start(
+            &self,
+            _program: &std::path::Path,
+            args: &[String],
+        ) -> std::io::Result<Box<dyn crate::share::RunningChild>> {
+            self.events.borrow_mut().push("start");
+            self.started.borrow_mut().push(args.to_vec());
+            Ok(Box::new(FakeChild {
+                code: self.exit_code,
+            }))
+        }
+        fn exec(&self, _program: &std::path::Path, args: &[String]) -> i32 {
+            self.events.borrow_mut().push("exec");
+            self.started.borrow_mut().push(args.to_vec());
+            self.exit_code
+        }
+        fn watch_signals(&self) -> Result<(), String> {
+            self.events.borrow_mut().push("watch");
+            if self.watch_fails {
+                Err("no handler".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn open_url(&self, url: &str) -> bool {
+            self.opened.borrow_mut().push(url.to_string());
+            true
+        }
+        fn cwd_name(&self) -> Option<String> {
+            self.cwd.clone()
+        }
     }
 
     fn future_creds() -> Credentials {
@@ -776,6 +876,7 @@ mod tests {
             now_ms: &now,
             prompt: &prompt,
             term: cap.term.get(),
+            host: &cap.host,
         };
         run(&argv, &deps)
     }
@@ -788,6 +889,7 @@ mod tests {
             prompts: RefCell::new(vec![]),
             answers: RefCell::new(vec![]),
             term: std::cell::Cell::new(Term::plain(80)),
+            host: FakeHost::new(),
         }
     }
 
@@ -1462,6 +1564,779 @@ mod tests {
             let parsed = json::parse(&c.out.borrow().join("\n")).unwrap();
             assert_eq!(parsed.get("signedIn").and_then(Json::as_bool), Some(true));
             assert!(c.requests.borrow().is_empty());
+        });
+    }
+
+    // ----------------------------------------------------------------------
+    // authproxy share (ADR-063)
+    // ----------------------------------------------------------------------
+
+    const SHARED: &str = r#"{"success":true,"created":true,"enabledAgain":false,"ownerReadded":false,"ownerEmail":"me@x.com","allow":{"emails":["me@x.com","alice@client.com"],"domains":["team.com"]},"site":{"slug":"myapp","name":"myapp","url":"https://myapp-x7k.on.authproxy.app","tunnel":{"status":"never_connected"}}}"#;
+
+    fn orgs_route(body: &str) -> (&'static str, u16, String) {
+        (
+            "GET https://dash.authproxy.app/api/orgs",
+            200,
+            body.to_string(),
+        )
+    }
+    fn one_org() -> (&'static str, u16, String) {
+        orgs_route(r#"{"organizations":[{"slug":"acme","name":"Acme"}]}"#)
+    }
+    fn share_ok() -> (&'static str, u16, String) {
+        (
+            "POST https://dash.authproxy.app/api/acme/shares",
+            200,
+            SHARED.to_string(),
+        )
+    }
+    fn body_of(c: &Captured, suffix: &str) -> Json {
+        let reqs = c.requests.borrow();
+        let r = reqs
+            .iter()
+            .find(|r| r.url.split('?').next().unwrap().ends_with(suffix))
+            .expect("request sent");
+        json::parse(r.body.as_deref().unwrap_or("null")).unwrap()
+    }
+    fn signed_in() {
+        store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+    }
+
+    #[test]
+    fn share_calls_sites_share_then_runs_the_connector() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            let code = run_with(
+                &[
+                    "share",
+                    "3000",
+                    "--allow",
+                    "alice@client.com, @team.com",
+                    "--allow",
+                    "bob@y.com",
+                ],
+                vec![one_org(), share_ok()],
+                &c,
+            );
+            assert_eq!(code, 0, "{:?}", c.err.borrow());
+            let body = body_of(&c, "/api/acme/shares");
+            assert_eq!(body.get_str("name"), Some("myapp")); // the directory's name
+            assert_eq!(body.get_str("localUrlHint"), Some("http://localhost:3000"));
+            let allow: Vec<&str> = body
+                .get("allow")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Json::as_str)
+                .collect();
+            assert_eq!(allow, vec!["alice@client.com", "@team.com", "bob@y.com"]);
+            assert!(body.get("replaceAllow").is_none());
+            // The connector, with no credential in its arguments. Nothing runs after it (no --rm, no browser): handed
+            // over with exec, so its signals are its own and no handler is installed here.
+            assert_eq!(
+                *c.host.started.borrow(),
+                vec![vec!["run", "acme/myapp", "--to", "http://localhost:3000"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect::<Vec<_>>()]
+            );
+            assert_eq!(*c.host.events.borrow(), vec!["exec"]);
+            let printed = c.out.borrow().join("\n");
+            assert!(printed.contains("https://myapp-x7k.on.authproxy.app"));
+            assert!(printed
+                .contains("Who can sign in: you (me@x.com), alice@client.com, anyone @team.com"));
+            assert!(
+                !printed.contains("ap_at_live")
+                    && !c.err.borrow().join("\n").contains("ap_at_live")
+            );
+            // Not a terminal: never asked, never opened.
+            assert!(c.prompts.borrow().is_empty());
+            assert!(c.host.opened.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn share_passes_options_after_double_dash_and_staging_to_the_connector() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            store::save_credentials(
+                &config::EnvName::Staging,
+                &Credentials {
+                    resource: "https://dash.staging.authproxy.app".into(),
+                    as_base: "https://staging.authproxy.app".into(),
+                    api_base: "https://dash.staging.authproxy.app".into(),
+                    ..future_creds()
+                },
+            )
+            .unwrap();
+            let c = cap();
+            let code = run_with(
+                &[
+                    "share",
+                    "--staging",
+                    "--name",
+                    "Demo",
+                    "--org",
+                    "acme",
+                    "--to",
+                    "https://localhost:8443/",
+                    "--",
+                    "--host-header",
+                    "preserve",
+                ],
+                vec![(
+                    "POST https://dash.staging.authproxy.app/api/acme/shares",
+                    200,
+                    SHARED.to_string(),
+                )],
+                &c,
+            );
+            assert_eq!(code, 0, "{:?}", c.err.borrow());
+            // --org given: no org lookup.
+            assert!(!c
+                .requests
+                .borrow()
+                .iter()
+                .any(|r| r.url.ends_with("/api/orgs")));
+            let reqs = c.requests.borrow();
+            let body = json::parse(reqs[0].body.as_deref().unwrap()).unwrap();
+            assert_eq!(body.get_str("name"), Some("Demo"));
+            assert_eq!(body.get_str("localUrlHint"), Some("https://localhost:8443"));
+            assert!(body.get("allow").is_none());
+            assert_eq!(
+                c.host.started.borrow()[0],
+                vec![
+                    "run",
+                    "acme/myapp",
+                    "--to",
+                    "https://localhost:8443",
+                    "--staging",
+                    "--host-header",
+                    "preserve"
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn share_reset_allow_sends_replace_allow() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            assert_eq!(
+                run_with(
+                    &["share", "3000", "--reset-allow"],
+                    vec![one_org(), share_ok()],
+                    &c
+                ),
+                0
+            );
+            let body = body_of(&c, "/api/acme/shares");
+            assert_eq!(body.get("replaceAllow").and_then(Json::as_bool), Some(true));
+            assert_eq!(
+                body.get("allow").unwrap().as_array().map(|a| a.len()),
+                Some(0)
+            );
+        });
+    }
+
+    #[test]
+    fn share_usage_errors_exit_2_without_any_request() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            for argv in [
+                vec!["share"],
+                vec!["share", "70000"],
+                vec!["share", "3k"],
+                vec!["share", "3000", "--bogus"],
+                vec!["share", "3000", "extra"],
+                vec!["share", "--to", "localhost:3000"],
+            ] {
+                let c = cap();
+                assert_eq!(run_with(&argv, vec![], &c), 2, "{argv:?}");
+                assert!(c.requests.borrow().is_empty(), "{argv:?}");
+                assert!(c.host.started.borrow().is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn share_without_the_connector_still_shares_and_prints_the_command() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let mut c = cap();
+            c.host.connector = None;
+            let code = run_with(&["share", "3000"], vec![one_org(), share_ok()], &c);
+            assert_eq!(code, 127);
+            let err = c.err.borrow().join("\n");
+            assert!(err.contains(
+                "Then run: authproxy-connector run acme/myapp --to http://localhost:3000"
+            ));
+            assert!(err.contains("install.sh"));
+            assert!(c.host.events.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn share_exit_code_is_the_connectors() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let mut c = cap();
+            c.host.exit_code = 5;
+            assert_eq!(
+                run_with(&["share", "3000"], vec![one_org(), share_ok()], &c),
+                5
+            );
+        });
+    }
+
+    #[test]
+    fn share_rm_deletes_after_the_connector_exits() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            let code = run_with(
+                &["share", "3000", "--rm"],
+                vec![
+                    one_org(),
+                    share_ok(),
+                    (
+                        "DELETE https://dash.authproxy.app/api/acme/sites/myapp",
+                        200,
+                        r#"{"success":true}"#.into(),
+                    ),
+                ],
+                &c,
+            );
+            assert_eq!(code, 0, "{:?}", c.err.borrow());
+            // Signals watched BEFORE the child exists, then the child; `--rm` runs after it.
+            assert_eq!(*c.host.events.borrow(), vec!["watch", "start"]);
+            let reqs = c.requests.borrow();
+            let del = reqs.iter().find(|r| r.method == "DELETE").unwrap();
+            assert_eq!(
+                del.url,
+                "https://dash.authproxy.app/api/acme/sites/myapp?confirm=myapp"
+            );
+            assert!(c.out.borrow().join("\n").contains("Deleted myapp."));
+        });
+    }
+
+    #[test]
+    fn share_rm_turns_the_site_off_for_a_member() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            let code = run_with(
+                &["share", "3000", "--rm"],
+                vec![
+                    one_org(),
+                    share_ok(),
+                    (
+                        "DELETE https://dash.authproxy.app/api/acme/sites/myapp",
+                        403,
+                        r#"{"message":"Forbidden"}"#.into(),
+                    ),
+                    (
+                        "POST https://dash.authproxy.app/api/acme/sites/myapp/enabled",
+                        200,
+                        r#"{"success":true}"#.into(),
+                    ),
+                ],
+                &c,
+            );
+            assert_eq!(code, 0, "{:?}", c.err.borrow());
+            assert_eq!(
+                body_of(&c, "/sites/myapp/enabled")
+                    .get("enabled")
+                    .and_then(Json::as_bool),
+                Some(false)
+            );
+            let out = c.out.borrow().join("\n");
+            assert!(out.contains("Turned off myapp"));
+            assert!(out.contains("Deleting needs an owner or admin"));
+        });
+    }
+
+    #[test]
+    fn share_rm_failure_makes_a_clean_exit_fail() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            let code = run_with(
+                &["share", "3000", "--rm"],
+                vec![
+                    one_org(),
+                    share_ok(),
+                    (
+                        "DELETE https://dash.authproxy.app/api/acme/sites/myapp",
+                        500,
+                        r#"{"message":"boom"}"#.into(),
+                    ),
+                ],
+                &c,
+            );
+            assert_eq!(code, 1);
+        });
+    }
+
+    #[test]
+    fn share_with_several_orgs_needs_org_without_a_terminal() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            let code = run_with(
+                &["share", "3000"],
+                vec![orgs_route(
+                    r#"{"organizations":[{"slug":"acme"},{"slug":"beta"}]}"#,
+                )],
+                &c,
+            );
+            assert_eq!(code, 2);
+            assert!(c.err.borrow().join("\n").contains("--org (acme, beta)"));
+            assert!(!c.requests.borrow().iter().any(|r| r.method == "POST"));
+        });
+    }
+
+    #[test]
+    fn share_with_several_orgs_asks_in_a_terminal() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = tty_cap(&[Some("acme"), Some("n")]);
+            let code = run_with(
+                &["share", "3000"],
+                vec![
+                    orgs_route(r#"{"organizations":[{"slug":"acme"},{"slug":"beta"}]}"#),
+                    share_ok(),
+                ],
+                &c,
+            );
+            assert_eq!(code, 0, "{:?}", c.err.borrow());
+            assert_eq!(c.prompts.borrow()[0], "Organization (acme, beta): ");
+            assert!(c.host.opened.borrow().is_empty()); // answered "n"
+        });
+    }
+
+    #[test]
+    fn share_server_refusal_is_shown_and_nothing_runs() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            let code = run_with(
+                &["share", "3000", "--allow", "@gmail.com"],
+                vec![one_org(), ("POST https://dash.authproxy.app/api/acme/shares", 422, r#"{"message":"@gmail.com is a public mail provider","code":"share_allow_public_domain"}"#.into())],
+                &c,
+            );
+            assert_eq!(code, 1);
+            assert!(c.err.borrow().join("\n").contains("public mail provider"));
+            assert!(c.host.started.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn share_against_a_dashboard_without_it_says_so() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            let code = run_with(
+                &["share", "3000"],
+                vec![
+                    one_org(),
+                    (
+                        "POST https://dash.authproxy.app/api/acme/shares",
+                        404,
+                        r#"{"message":"Not Found"}"#.into(),
+                    ),
+                ],
+                &c,
+            );
+            assert_eq!(code, 1);
+            assert!(c
+                .err
+                .borrow()
+                .join("\n")
+                .contains("doesn't offer `share` yet"));
+        });
+    }
+
+    #[test]
+    fn share_opens_the_url_once_connected_in_a_terminal() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = tty_cap(&[Some("")]);
+            let code = run_with(
+                &["share", "3000"],
+                vec![
+                    one_org(),
+                    share_ok(),
+                    (
+                        "GET https://dash.authproxy.app/api/acme/sites/myapp/tunnel",
+                        200,
+                        r#"{"status":"connected"}"#.into(),
+                    ),
+                ],
+                &c,
+            );
+            assert_eq!(code, 0, "{:?}", c.err.borrow());
+            assert_eq!(
+                *c.host.opened.borrow(),
+                vec!["https://myapp-x7k.on.authproxy.app".to_string()]
+            );
+            assert_eq!(*c.host.events.borrow(), vec!["watch", "start"]);
+            // --no-open: not even asked, and it works (review B2: it used to exit 2 on "unknown flag --open").
+            let c2 = tty_cap(&[]);
+            assert_eq!(
+                run_with(
+                    &["share", "3000", "--no-open"],
+                    vec![one_org(), share_ok()],
+                    &c2
+                ),
+                0,
+                "{:?}",
+                c2.err.borrow()
+            );
+            assert!(c2.prompts.borrow().is_empty());
+            assert_eq!(*c2.host.events.borrow(), vec!["exec"]);
+        });
+    }
+
+    #[test]
+    fn share_never_opens_a_url_that_isnt_plain_https() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = tty_cap(&[Some("y")]);
+            let evil = SHARED.replace("https://myapp-x7k.on.authproxy.app", "https://x.app/&calc");
+            let code = run_with(
+                &["share", "3000"],
+                vec![
+                    one_org(),
+                    ("POST https://dash.authproxy.app/api/acme/shares", 200, evil),
+                ],
+                &c,
+            );
+            assert_eq!(code, 0);
+            assert!(c.prompts.borrow().is_empty());
+            assert!(c.host.opened.borrow().is_empty());
+        });
+    }
+
+    const MY_SITES: &str = r#"{"filters":{"mine":true},"sites":[{"slug":"myapp","name":"myapp","url":"https://myapp-x7k.on.authproxy.app","enabled":true,"allowedEmails":["me@x.com","a@b.com"],"allowedDomains":[],"tunnel":{"status":"connected"}},{"slug":"blog","name":"Blog","url":"https://blog-x7k.on.authproxy.app","enabled":true,"allowedEmails":[],"allowedDomains":[],"tunnel":null}]}"#;
+
+    #[test]
+    fn share_list_shows_only_my_tunnel_sites() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            let code = run_with(
+                &["share", "list"],
+                vec![
+                    one_org(),
+                    (
+                        "GET https://dash.authproxy.app/api/acme/sites",
+                        200,
+                        MY_SITES.into(),
+                    ),
+                ],
+                &c,
+            );
+            assert_eq!(code, 0);
+            assert!(c
+                .requests
+                .borrow()
+                .iter()
+                .any(|r| r.url == "https://dash.authproxy.app/api/acme/sites?mine=true"));
+            let out = c.out.borrow().join("\n");
+            assert!(
+                out.contains("myapp  https://myapp-x7k.on.authproxy.app  connected  2 allow rules")
+            );
+            assert!(!out.contains("blog"));
+        });
+    }
+
+    #[test]
+    fn share_stop_turns_off_and_share_rm_deletes_by_name() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            let list = (
+                "GET https://dash.authproxy.app/api/acme/sites",
+                200,
+                MY_SITES.to_string(),
+            );
+            assert_eq!(
+                run_with(
+                    &["share", "stop", "MyApp"],
+                    vec![
+                        one_org(),
+                        list.clone(),
+                        (
+                            "POST https://dash.authproxy.app/api/acme/sites/myapp/enabled",
+                            200,
+                            "{}".into()
+                        )
+                    ],
+                    &c
+                ),
+                0
+            );
+            assert_eq!(
+                body_of(&c, "/sites/myapp/enabled")
+                    .get("enabled")
+                    .and_then(Json::as_bool),
+                Some(false)
+            );
+
+            let c2 = cap();
+            assert_eq!(
+                run_with(
+                    &["share", "rm", "myapp"],
+                    vec![
+                        one_org(),
+                        list.clone(),
+                        (
+                            "DELETE https://dash.authproxy.app/api/acme/sites/myapp",
+                            403,
+                            "{}".into()
+                        )
+                    ],
+                    &c2
+                ),
+                3
+            );
+            let c3 = cap();
+            assert_eq!(
+                run_with(
+                    &["share", "stop", "blog"],
+                    vec![one_org(), list.clone()],
+                    &c3
+                ),
+                1
+            ); // not a share
+            assert!(!c3.requests.borrow().iter().any(|r| r.method == "POST"));
+            let c4 = cap();
+            assert_eq!(run_with(&["share", "rm"], vec![], &c4), 2);
+        });
+    }
+
+    #[test]
+    fn share_help_is_builtin_and_needs_no_session() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let c = cap();
+            assert_eq!(run_with(&["share", "--help"], vec![], &c), 0);
+            assert!(c.out.borrow().join("\n").contains("authproxy share <port>"));
+            assert!(c.requests.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn share_switches_never_swallow_the_next_word() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            // `--reset-allow alice@x.com` must not silently drop alice: she is an unexpected argument (exit 2).
+            let c = cap();
+            assert_eq!(
+                run_with(
+                    &["share", "3000", "--reset-allow", "alice@x.com"],
+                    vec![],
+                    &c
+                ),
+                2
+            );
+            assert!(c.err.borrow().join("\n").contains("alice@x.com"));
+            // And `--rm --allow …` keeps both.
+            let c2 = cap();
+            let code = run_with(
+                &["share", "3000", "--rm", "--allow", "bob@y.com"],
+                vec![
+                    one_org(),
+                    share_ok(),
+                    (
+                        "DELETE https://dash.authproxy.app/api/acme/sites/myapp",
+                        200,
+                        "{}".into(),
+                    ),
+                ],
+                &c2,
+            );
+            assert_eq!(code, 0, "{:?}", c2.err.borrow());
+            let body = body_of(&c2, "/api/acme/shares");
+            assert_eq!(body.get("allow").unwrap().as_array().unwrap().len(), 1);
+        });
+    }
+
+    #[test]
+    fn share_rm_turns_off_a_reused_site_instead_of_deleting_it() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            let reused = SHARED.replace(r#""created":true"#, r#""created":false"#);
+            let code = run_with(
+                &["share", "3000", "--rm"],
+                vec![
+                    one_org(),
+                    (
+                        "POST https://dash.authproxy.app/api/acme/shares",
+                        200,
+                        reused,
+                    ),
+                    (
+                        "POST https://dash.authproxy.app/api/acme/sites/myapp/enabled",
+                        200,
+                        "{}".into(),
+                    ),
+                ],
+                &c,
+            );
+            assert_eq!(code, 0, "{:?}", c.err.borrow());
+            assert!(!c.requests.borrow().iter().any(|r| r.method == "DELETE"));
+            assert_eq!(
+                body_of(&c, "/sites/myapp/enabled")
+                    .get("enabled")
+                    .and_then(Json::as_bool),
+                Some(false)
+            );
+            assert!(c
+                .out
+                .borrow()
+                .join("\n")
+                .contains("existed before this run"));
+        });
+    }
+
+    #[test]
+    fn share_list_stop_rm_refuse_a_list_that_doesnt_say_mine() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            // An older dashboard: `mine` ignored, every site of the org returned, no `filters`.
+            let unfiltered = MY_SITES.replace(r#""filters":{"mine":true},"#, "");
+            for argv in [
+                vec!["share", "list"],
+                vec!["share", "stop", "myapp"],
+                vec!["share", "rm", "myapp"],
+            ] {
+                let c = cap();
+                let code = run_with(
+                    &argv,
+                    vec![
+                        one_org(),
+                        (
+                            "GET https://dash.authproxy.app/api/acme/sites",
+                            200,
+                            unfiltered.clone(),
+                        ),
+                    ],
+                    &c,
+                );
+                assert_eq!(code, 1, "{argv:?}");
+                assert!(
+                    !c.requests.borrow().iter().any(|r| r.method != "GET"),
+                    "{argv:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn share_stop_prefers_the_slug_and_refuses_an_ambiguous_name() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let two = r#"{"filters":{"mine":true},"sites":[{"slug":"demo","name":"Demo","url":"https://a","tunnel":{"status":"connected"}},{"slug":"demo-k3x9","name":"demo","url":"https://b","tunnel":{"status":"connected"}},{"slug":"other","name":"Demo-k3x9","url":"https://c","tunnel":{"status":"connected"}}]}"#;
+            let list = (
+                "GET https://dash.authproxy.app/api/acme/sites",
+                200,
+                two.to_string(),
+            );
+            // "demo" is a slug: it wins over the two sites named demo / Demo.
+            let c = cap();
+            assert_eq!(
+                run_with(
+                    &["share", "stop", "demo"],
+                    vec![
+                        one_org(),
+                        list.clone(),
+                        (
+                            "POST https://dash.authproxy.app/api/acme/sites/demo/enabled",
+                            200,
+                            "{}".into()
+                        )
+                    ],
+                    &c
+                ),
+                0
+            );
+            // "DEMO" is no slug and names two shares: refused, nothing sent.
+            let c2 = cap();
+            assert_eq!(
+                run_with(
+                    &["share", "stop", "DEMO"],
+                    vec![one_org(), list.clone()],
+                    &c2
+                ),
+                2
+            );
+            assert!(c2.err.borrow().join("\n").contains("demo, demo-k3x9"));
+            assert!(!c2.requests.borrow().iter().any(|r| r.method == "POST"));
+        });
+    }
+
+    #[test]
+    fn share_rm_refuses_to_start_when_signals_cant_be_watched() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let mut c = cap();
+            c.host.watch_fails = true;
+            let code = run_with(&["share", "3000", "--rm"], vec![one_org(), share_ok()], &c);
+            assert_eq!(code, 1);
+            assert_eq!(*c.host.events.borrow(), vec!["watch"]); // never started: nothing left detached
+            assert!(c.err.borrow().join("\n").contains("Run without --rm"));
+        });
+    }
+
+    #[test]
+    fn share_rm_says_what_ctrl_c_does() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            run_with(
+                &["share", "3000", "--rm"],
+                vec![
+                    one_org(),
+                    share_ok(),
+                    (
+                        "DELETE https://dash.authproxy.app/api/acme/sites/myapp",
+                        200,
+                        "{}".into(),
+                    ),
+                ],
+                &c,
+            );
+            let out = c.out.borrow().join("\n");
+            assert!(out.contains("then --rm removes the share"));
+            assert!(!out.contains("the URL stays yours"));
         });
     }
 }

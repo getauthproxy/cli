@@ -156,6 +156,47 @@ stderr with the new one; they will be removed in a later release.
 Help and other human output is plain text when stdout is not a terminal or `NO_COLOR` is set,
 and wraps to the terminal width (`COLUMNS` overrides it).
 
+### Share an app on this machine: `authproxy share`
+
+```bash
+authproxy share 3000 --allow alice@client.com,@myteam.com
+```
+
+```
+✓ Shared myapp → https://myapp-x7k.on.authproxy.app
+  Who can sign in: you (sam@example.com), alice@client.com, anyone @myteam.com
+  Ctrl-C stops the tunnel; the URL stays yours.
+```
+
+`share` serves `http://localhost:<port>` at a stable https URL that only you can open, plus the people and domains
+you allow, each with a verified Google, GitHub or Microsoft sign-in. It creates (or reuses) **your** tunnel site for
+this project, named after the current directory, then runs the connector (`authproxy-connector`, which must be on
+your `PATH`) until Ctrl-C. The site, its URL and its access log stay after Ctrl-C.
+
+| Flag | Meaning |
+|---|---|
+| `--allow <list>` | Emails and `@domains` to **add** (comma-separated, repeatable). `*` and public mail domains (`@gmail.com`) are refused: name the people |
+| `--reset-allow` | The list becomes you + this run's `--allow` |
+| `--name <name>` | The project name (default: the current directory's name) |
+| `--org <org>` | The organization (default: your only one; asked in a terminal when you have several) |
+| `--to <url>` | Another local target, such as `https://localhost:8443` |
+| `--rm` | On exit, delete the site this run created (owners and admins), else turn it off |
+| `--no-open` | Don't offer to open the URL in your browser once the tunnel is up |
+| `-- <options>` | Passed to the connector unchanged, e.g. `-- --host-header preserve` |
+
+```bash
+authproxy share list           # your shares in the organization
+authproxy share stop <name>    # turn one off (nothing is deleted)
+authproxy share rm <name>      # delete it (owners and admins)
+```
+
+Like `authproxy tunnel`, `share` gives the connector no credential: the connector uses its own login or reads this
+CLI's session. Without `--rm` (and the browser offer), `authproxy` hands over to the connector as `authproxy tunnel`
+does. With them, the connector runs as a child: Ctrl-C, SIGTERM and SIGHUP to `authproxy` are forwarded to it once each, it
+stops cleanly, and `--rm` runs afterwards (a Ctrl-C during `--rm` stops `authproxy` with status 130). `--rm` deletes only a site this run created; a site that already existed
+is turned off instead. `share list | stop | rm` act only when AuthProxy confirms the list is yours alone. `share` exits with the connector's exit code, or `127` when the connector
+is not installed (the site is shared anyway, and the exact command to run is printed).
+
 ### Tunnels: the connector shortcut
 
 ```bash
@@ -178,12 +219,13 @@ with `127`.
   docker run -d --restart unless-stopped -e AUTHPROXY_CONNECTOR_KEY=<connector key> ghcr.io/getauthproxy/connector run <org>/<slug> --to http://<service>:3000
   ```
 - Only absolute `PATH` entries are searched, so a file in the current directory is never run.
+- `authproxy tunnel` stays as it is. To share a local app with named people, use `authproxy share` (above).
 
 ### Exit codes
 
 `0` success · `1` generic error · `2` usage error (including an unknown command) · `3` OAuth or permission error (for example, a
-write command with a read-only token) · `4` sign in first (not signed in, or the session expired) · `127` `authproxy tunnel` could not
-find the connector (otherwise `authproxy tunnel` exits with the connector's own code).
+write command with a read-only token) · `4` sign in first (not signed in, or the session expired) · `127` `authproxy tunnel` or `authproxy share` could not
+find the connector (otherwise both exit with the connector's own code).
 
 ### Files
 

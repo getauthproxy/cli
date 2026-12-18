@@ -51,6 +51,7 @@ fn main() {
         now_ms: &now,
         prompt: &prompt,
         term: Term::detect(no_input),
+        host: &authproxy::share::SystemHost,
     };
 
     std::process::exit(run(&argv, &deps));
