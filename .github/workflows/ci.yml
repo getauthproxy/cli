@@ -29,7 +29,7 @@ jobs:
   # blocks a pull request: GitHub Free shares a handful of macOS runners across the organization.
   # Linux + Windows and their SHA256SUMS: required.
   release-dry-run:
-    uses: getauthproxy/.github/.github/workflows/rust-release-build.yml@3610f4d24ea2358d0ea9ce7b0646d51057fcffac # getauthproxy/.github#6 (raw binaries); re-pin to v1.2.0 before merge
+    uses: getauthproxy/.github/.github/workflows/rust-release-build.yml@9e7f5cee5aa7643bcf864effdc9758c3b6166de2 # main after #6 (v1.2.0 pending)
     with:
       bin: authproxy
       targets: no-macos
@@ -39,7 +39,7 @@ jobs:
   # Both macOS builds: best effort (not a required check, and no required job needs it). The real
   # release (release.yml) builds all five targets and fails without the macOS binaries.
   release-dry-run-macos:
-    uses: getauthproxy/.github/.github/workflows/rust-release-build.yml@3610f4d24ea2358d0ea9ce7b0646d51057fcffac # getauthproxy/.github#6 (raw binaries); re-pin to v1.2.0 before merge
+    uses: getauthproxy/.github/.github/workflows/rust-release-build.yml@9e7f5cee5aa7643bcf864effdc9758c3b6166de2 # main after #6 (v1.2.0 pending)
     with:
       bin: authproxy
       targets: macos
