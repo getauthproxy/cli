@@ -229,6 +229,9 @@ pub struct UpdateDeps<'a> {
     pub prompt: &'a dyn Fn(&str) -> Option<String>,
     pub interactive: bool,
     pub env: &'a dyn Fn(&str) -> Option<String>,
+    /// The program running `update`, and the one it updates too when it finds it on `PATH`.
+    pub this: Tool,
+    pub companion: Option<Tool>,
     /// This binary's path as the OS reports it (not yet resolved).
     pub current_exe: Option<PathBuf>,
     /// This binary's version.
@@ -678,7 +681,7 @@ Options:
   --json          with --check: the plan as JSON
 ";
 
-fn parse_options(args: &[String]) -> Result<Options, String> {
+fn parse_options(args: &[String], has_companion: bool) -> Result<Options, String> {
     let mut o = Options {
         check: false,
         yes: false,
@@ -689,9 +692,9 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         match a.as_str() {
             "--check" => o.check = true,
             "--yes" | "-y" => o.yes = true,
-            "--no-connector" => o.no_connector = true,
+            "--no-connector" if has_companion => o.no_connector = true,
             "--json" => o.json = true,
-            other => return Err(format!("unknown option for `authproxy update`: {other}")),
+            other => return Err(format!("unknown option for `update`: {other}")),
         }
     }
     if o.json && !o.check {
@@ -733,7 +736,7 @@ pub fn run(args: &[String], deps: &UpdateDeps) -> i32 {
         (deps.out)(HELP.trim_end());
         return 0;
     }
-    let opts = match parse_options(args) {
+    let opts = match parse_options(args, deps.companion.is_some()) {
         Ok(o) => o,
         Err(m) => {
             (deps.err)(&format!("error: {m}"));
@@ -741,38 +744,42 @@ pub fn run(args: &[String], deps: &UpdateDeps) -> i32 {
         }
     };
 
-    // This CLI.
-    let Some(cli_path) = deps.current_exe.clone() else {
-        (deps.err)("error: can't find where this authproxy binary is");
-        return 1;
-    };
-    let Some(cli_current) = parse_version(deps.cli_version) else {
+    // This binary.
+    let this = deps.this;
+    let Some(this_path) = deps.current_exe.clone() else {
         (deps.err)(&format!(
-            "error: this authproxy reports version {}, which isn't a release; update it by hand",
-            deps.cli_version
+            "error: can't find where this {} binary is",
+            this.bin
         ));
         return 1;
     };
-    let cli_latest = match latest_release(&CLI, deps) {
+    let Some(this_current) = parse_version(deps.cli_version) else {
+        (deps.err)(&format!(
+            "error: this {} reports version {}, which isn't a release; update it by hand",
+            this.bin, deps.cli_version
+        ));
+        return 1;
+    };
+    let this_latest = match latest_release(&this, deps) {
         Ok(v) => v,
         Err(m) => {
             (deps.err)(&format!("error: {m}"));
             return 1;
         }
     };
-    let mut plans = vec![plan_for(CLI, cli_path, cli_current, cli_latest, deps)];
+    let mut plans = vec![plan_for(this, this_path, this_current, this_latest, deps)];
 
-    // The connector, when one is on PATH.
-    if !opts.no_connector {
-        if let Some(path) = (deps.find_program)(CONNECTOR.bin) {
-            match (deps.version_of)(&path, &CONNECTOR) {
+    // The companion (the connector, for the CLI), when one is on PATH.
+    if let Some(other) = deps.companion.filter(|_| !opts.no_connector) {
+        if let Some(path) = (deps.find_program)(other.bin) {
+            match (deps.version_of)(&path, &other) {
                 None => (deps.err)(&format!(
                     "note: found {} but couldn't read its version; skipping it",
                     path.display()
                 )),
-                Some(current) => match latest_release(&CONNECTOR, deps) {
-                    Ok(latest) => plans.push(plan_for(CONNECTOR, path, current, latest, deps)),
-                    Err(m) => (deps.err)(&format!("note: skipping the connector: {m}")),
+                Some(current) => match latest_release(&other, deps) {
+                    Ok(latest) => plans.push(plan_for(other, path, current, latest, deps)),
+                    Err(m) => (deps.err)(&format!("note: skipping {}: {m}", other.bin)),
                 },
             }
         }
@@ -808,7 +815,10 @@ pub fn run(args: &[String], deps: &UpdateDeps) -> i32 {
         .any(|p| matches!(p.action, Action::SelfUpdate | Action::Run(..)));
     if runnable && !opts.yes {
         if !deps.interactive {
-            (deps.err)("error: not a terminal, so nothing was changed: run `authproxy update --yes` to update");
+            (deps.err)(&format!(
+                "error: not a terminal, so nothing was changed: run `{} update --yes` to update",
+                deps.this.bin
+            ));
             return 1;
         }
         let answer = (deps.prompt)("Update now? [y/N] ").unwrap_or_default();
@@ -1085,8 +1095,10 @@ mod tests {
         out: RefCell<Vec<String>>,
         err: RefCell<Vec<String>>,
         ran: RefCell<Vec<String>>,
-        /// version reported by `<path> --version`, by file content prefix
+        /// The connector found on PATH.
         connector: Option<PathBuf>,
+        this: Tool,
+        companion: Option<Tool>,
     }
 
     fn tmpdir() -> PathBuf {
@@ -1110,6 +1122,8 @@ mod tests {
                 err: RefCell::new(vec![]),
                 ran: RefCell::new(vec![]),
                 connector: None,
+                this: CLI,
+                companion: Some(CONNECTOR),
             }
         }
         fn route(&self, url: &str, status: u16, headers: &[(&str, &str)], body: &[u8]) {
@@ -1174,7 +1188,7 @@ mod tests {
         interactive: bool,
         answer: &str,
     ) -> i32 {
-        let exe = w.dir.join("authproxy");
+        let exe = w.dir.join(w.this.bin);
         let get = |req: &HttpRequest| -> io::Result<HttpResponse> {
             w.requested.borrow_mut().push(req.url.clone());
             let routes = w.routes.borrow();
@@ -1237,6 +1251,8 @@ mod tests {
             prompt: &prompt,
             interactive,
             env: &env,
+            this: w.this,
+            companion: w.companion,
             current_exe: Some(exe),
             cli_version,
             find_program: &find_program,
@@ -1488,6 +1504,40 @@ mod tests {
             fs::read_to_string(&conn).unwrap(),
             "authproxy-connector 0.3.0 (linux-x64)"
         );
+    }
+
+    #[test]
+    fn the_connector_updates_itself_alone() {
+        let mut w = World::new();
+        w.this = CONNECTOR;
+        w.companion = None;
+        w.exe(
+            "authproxy-connector",
+            "authproxy-connector 0.4.0 (linux-x64)",
+        );
+        w.latest(&CONNECTOR, "0.5.0");
+        w.release(
+            &CONNECTOR,
+            "0.5.0",
+            b"authproxy-connector 0.5.0 (linux-x64)",
+            None,
+        );
+        assert_eq!(
+            run_update(&w, &["--yes"], "0.4.0", false, ""),
+            0,
+            "{:?}",
+            w.err.borrow()
+        );
+        assert_eq!(
+            fs::read_to_string(w.dir.join("authproxy-connector")).unwrap(),
+            "authproxy-connector 0.5.0 (linux-x64)"
+        );
+        assert!(!w
+            .requested
+            .borrow()
+            .iter()
+            .any(|u| u.contains("getauthproxy/cli")));
+        assert_eq!(run_update(&w, &["--no-connector"], "0.5.0", false, ""), 2);
     }
 
     #[test]

@@ -98,6 +98,8 @@ fn run_update(args: &[String], current_exe: Option<std::path::PathBuf>) -> i32 {
         prompt: &prompt,
         interactive: Term::detect(false).interactive,
         env: &env,
+        this: update::CLI,
+        companion: Some(update::CONNECTOR),
         current_exe,
         cli_version: &version,
         find_program: &find_program,
