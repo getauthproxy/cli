@@ -14,6 +14,7 @@ pub mod help;
 pub mod httpcore;
 pub mod json;
 pub mod manifest;
+pub mod notice;
 pub mod oauth;
 pub mod output;
 pub mod session;
@@ -22,6 +23,7 @@ pub mod store;
 pub mod term;
 pub mod tls;
 pub mod tunnel;
+pub mod update;
 pub mod urlenc;
 
 #[cfg(test)]

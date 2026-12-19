@@ -21,6 +21,8 @@ pub struct Term {
     pub interactive: bool,
     /// Stdout is a terminal (a human is reading what we print).
     pub stdout_tty: bool,
+    /// Stderr is a terminal (the update notice, ADR-071 §4, is shown only then).
+    pub stderr_tty: bool,
     /// Style stdout with ANSI bold / dim.
     pub color: bool,
     /// Columns to wrap stdout at.
@@ -33,6 +35,7 @@ impl Term {
         Term {
             interactive: false,
             stdout_tty: false,
+            stderr_tty: false,
             color: false,
             width: width.max(MIN_WIDTH),
         }
@@ -55,6 +58,7 @@ impl Term {
         Term {
             interactive,
             stdout_tty,
+            stderr_tty: std::io::stderr().is_terminal(),
             color,
             width: detect_width(stdout_tty),
         }

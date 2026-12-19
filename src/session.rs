@@ -164,10 +164,12 @@ mod tests {
                 Ok(b) => HttpResponse {
                     status: 200,
                     body: b,
+                    headers: Vec::new(),
                 },
                 Err(b) => HttpResponse {
                     status: 400,
                     body: b,
+                    headers: Vec::new(),
                 },
             })
         }

@@ -31,6 +31,9 @@ webpki-roots = "0.26"
 # outlive it to run `--rm`, and forwards Ctrl-C / SIGTERM / SIGHUP to it. std has no signal handling and our code
 # forbids `unsafe`; the connector uses the same crate and feature.
 ctrlc = { version = "3.5", features = ["termination"] }
+# SHA-256 of a downloaded release binary (`authproxy update`, ADR-071). Already linked by rustls as its crypto
+# provider, so this adds no code: crypto primitives are never hand-written. The connector uses it the same way.
+ring = "0.17"
 
 # Our own code forbids `unsafe` (the TLS crates use it internally; that's theirs).
 [lints.rust]

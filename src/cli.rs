@@ -11,15 +11,17 @@ use crate::args::{self, Flags};
 use crate::config::{self, EnvConfig};
 use crate::error::{AppError, LoginReason};
 use crate::help;
-use crate::httpcore::{Http, TransportFn};
+use crate::httpcore::{Http, HttpRequest, HttpResponse, TransportFn};
 use crate::json::{self, num_from_i64, Json};
 use crate::manifest::{self, Command};
+use crate::notice;
 use crate::oauth::{self, PollHooks};
 use crate::output::{self, sanitize};
 use crate::session;
 use crate::share::{self, ProcessHost, ShareDeps};
 use crate::store::{self, Credentials};
 use crate::term::Term;
+use std::cell::Cell;
 
 const DEFAULT_SCOPE: &str = "dashboard:read dashboard:write offline_access";
 const MANIFEST_TTL_MS: i128 = 5 * 60_000;
@@ -40,6 +42,9 @@ pub struct Deps<'a> {
     pub term: Term,
     /// Processes, the browser and the working directory (`authproxy share`).
     pub host: &'a dyn ProcessHost,
+    /// Environment variables the update notice reads (`CI`, `AUTHPROXY_NO_UPDATE_NOTICE`, install-method hints);
+    /// injected so tests don't depend on the runner's environment (CI sets `CI=true`).
+    pub env: &'a dyn Fn(&str) -> Option<String>,
 }
 
 /// Parse the CLI args and run. Returns a process exit code (0 = success).
@@ -76,8 +81,19 @@ pub fn run(argv: &[String], deps: &Deps) -> i32 {
     };
     let json = args::has_flag(flags, "json");
     let verbose = args::has_flag(flags, "verbose");
+    // ADR-071 §4: remember the release headers the control plane sends on any API response of this run.
+    let releases: Cell<Option<notice::Releases>> = Cell::new(None);
+    let capturing = |req: &HttpRequest| -> std::io::Result<HttpResponse> {
+        let res = (deps.transport)(req)?;
+        if same_origin(&req.url, &env.api_base) {
+            if let Some(r) = notice::releases_from_headers(&res.headers) {
+                releases.set(Some(r));
+            }
+        }
+        Ok(res)
+    };
     let http = Http {
-        transport: deps.transport,
+        transport: &capturing,
         verbose,
     };
 
@@ -114,7 +130,7 @@ pub fn run(argv: &[String], deps: &Deps) -> i32 {
         _ => cmd_dynamic(&env, positionals, flags, json, &http, deps),
     };
 
-    match result {
+    let code = match result {
         Ok(code) => code,
         Err(AppError::NeedsLogin(reason)) => {
             (deps.err)(reason.message());
@@ -140,7 +156,33 @@ pub fn run(argv: &[String], deps: &Deps) -> i32 {
             (deps.err)(&format!("error: {m}"));
             5
         }
-    }
+    };
+
+    let gate = notice::Gate {
+        stderr_tty: deps.term.stderr_tty,
+        json,
+        command: positionals.first().map(String::as_str),
+        env: deps.env,
+    };
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    notice::maybe_show(
+        releases.get(),
+        &config::cli_version(),
+        &gate,
+        i64::try_from((deps.now_ms)() / 1000).unwrap_or(0),
+        &store::config_dir(),
+        exe.as_deref(),
+        deps.err,
+    );
+    code
+}
+
+/// `url` is on `base`'s origin (scheme + host + port), so only our own API's headers count.
+fn same_origin(url: &str, base: &str) -> bool {
+    let base = base.trim_end_matches('/');
+    url == base || url.starts_with(&format!("{base}/"))
 }
 
 /// Valid credentials, or — in a terminal, when signing in would fix it — an offer to sign in
@@ -831,6 +873,8 @@ mod tests {
         answers: RefCell<Vec<Option<String>>>,
         term: std::cell::Cell<Term>,
         host: FakeHost,
+        /// Headers on every fake response (ADR-071's release headers).
+        headers: RefCell<Vec<(String, String)>>,
     }
 
     /// `authproxy share`'s process host, recorded: no process ever runs in tests.
@@ -948,6 +992,7 @@ mod tests {
                     return Ok(HttpResponse {
                         status: *status,
                         body: body.clone(),
+                        headers: cap.headers.borrow().clone(),
                     });
                 }
             }
@@ -963,6 +1008,8 @@ mod tests {
             prompt: &prompt,
             term: cap.term.get(),
             host: &cap.host,
+            // A clean environment: no `CI`, no silencing variable (the CI runner sets `CI=true`).
+            env: &|_: &str| None,
         };
         run(&argv, &deps)
     }
@@ -976,6 +1023,7 @@ mod tests {
             answers: RefCell::new(vec![]),
             term: std::cell::Cell::new(Term::plain(80)),
             host: FakeHost::new(),
+            headers: RefCell::new(vec![]),
         }
     }
 
@@ -985,6 +1033,7 @@ mod tests {
         c.term.set(Term {
             interactive: true,
             stdout_tty: true,
+            stderr_tty: false,
             color: false,
             width: 80,
         });
@@ -1184,6 +1233,72 @@ mod tests {
             let printed = c.err.borrow().join("\n");
             assert!(printed.contains("dashboard:write"));
             assert!(printed.to_lowercase().contains("login"));
+        });
+    }
+
+    #[test]
+    fn the_update_notice_follows_the_api_headers_once_a_day_and_never_with_json() {
+        let _g = env_lock();
+        with_temp_config_dir(|dir| {
+            store::save_credentials(
+                &config::EnvName::Prod,
+                store::DEFAULT_PROFILE,
+                &future_creds(),
+            )
+            .unwrap();
+            let routes = || vec![manifest_route(), sites_route()];
+            let notice_lines = |c: &Captured| {
+                c.err
+                    .borrow()
+                    .iter()
+                    .filter(|l| l.contains("newer authproxy"))
+                    .count()
+            };
+            let with_headers = |stderr_tty: bool| {
+                let c = cap();
+                c.term.set(Term {
+                    stderr_tty,
+                    ..Term::plain(80)
+                });
+                *c.headers.borrow_mut() = vec![
+                    ("X-AuthProxy-CLI-Latest".into(), "99.0.0".into()),
+                    ("X-AuthProxy-CLI-Minimum".into(), "0.1.0".into()),
+                ];
+                c
+            };
+            // --json, or stderr not a terminal: never.
+            let c = with_headers(true);
+            assert_eq!(
+                run_with(&["sites", "list", "--org", "acme", "--json"], routes(), &c),
+                0
+            );
+            assert_eq!(notice_lines(&c), 0);
+            let c = with_headers(false);
+            assert_eq!(
+                run_with(&["sites", "list", "--org", "acme"], routes(), &c),
+                0
+            );
+            assert_eq!(notice_lines(&c), 0);
+            // A terminal: once, on stderr only, with the update command; then not again today.
+            let c = with_headers(true);
+            assert_eq!(
+                run_with(&["sites", "list", "--org", "acme"], routes(), &c),
+                0
+            );
+            assert_eq!(notice_lines(&c), 1, "{:?}", c.err.borrow());
+            assert!(c
+                .err
+                .borrow()
+                .iter()
+                .any(|l| l.contains("Update with: authproxy update")));
+            assert!(!c.out.borrow().iter().any(|l| l.contains("newer authproxy")));
+            assert!(dir.join("update-notice.json").exists());
+            let c = with_headers(true);
+            assert_eq!(
+                run_with(&["sites", "list", "--org", "acme"], routes(), &c),
+                0
+            );
+            assert_eq!(notice_lines(&c), 0);
         });
     }
 

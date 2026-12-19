@@ -100,6 +100,30 @@ cargo install --locked --git https://github.com/getauthproxy/cli authproxy
 
 The CLI is not on crates.io.
 
+### Updating
+
+```bash
+authproxy update           # asks first; --yes to skip the question, --check to only look
+```
+
+It updates the CLI, and the connector (`authproxy-connector`) when it is on your `PATH`, the way each was
+installed:
+
+| Installed with | `authproxy update` |
+|---|---|
+| Homebrew | runs `brew upgrade getauthproxy/tap/authproxy` (prints it first) |
+| `cargo install` | runs `cargo install --locked --force --git … --tag vX.Y.Z authproxy` |
+| The installer script, a release binary | downloads the new release binary from GitHub, checks it against the release's `SHA256SUMS`, checks that it runs, then replaces the old one in place (on Windows the old `.exe` is renamed to `authproxy.exe.old` and removed on the next run) |
+| A package manager, the container image, a directory you can't write | changes nothing and tells you what to run |
+
+`authproxy update --check` exits `0` when everything is up to date and `10` when an update exists.
+
+**Update notice.** The AuthProxy API tells the CLI which release is current (`X-AuthProxy-CLI-Latest` and
+`-Minimum` headers). When yours is older, the CLI says so on stderr at the end of a command, at most once a
+day. It never does in `--json` output, when stderr isn't a terminal, or in CI. `AUTHPROXY_NO_UPDATE_NOTICE=1`
+turns it off. The CLI makes no request of its own for this, and contacts GitHub only when you run
+`authproxy update`.
+
 ## Usage
 
 ```bash
@@ -242,7 +266,7 @@ with `127`.
 `0` success · `1` generic error · `2` usage error (including an unknown command) · `3` OAuth or permission error (for example, a
 write command with a read-only token) · `4` sign in first (not signed in, or the session expired) · `5` temporary failure while
 refreshing the sign-in (retry) · `127` `authproxy tunnel` or `authproxy share` could not
-find the connector (otherwise both exit with the connector's own code).
+find the connector (otherwise both exit with the connector's own code) · `10` `authproxy update --check` found an update.
 
 ### Files
 
@@ -252,7 +276,7 @@ in the same file (format version 2; the default profile stays where version 1 pu
 `credentials.lock` next to it serializes refreshes. Other tools should call
 `authproxy auth print-access-token` rather than read the file: its format is not a public interface. The last
 manifest is cached next to it (`manifest-prod.json`): commands reuse it for five minutes, and help
-falls back to it when you are signed out or offline.
+falls back to it when you are signed out or offline. `update-notice.json` remembers when the update notice was last shown.
 
 ## Security
 
@@ -268,6 +292,11 @@ falls back to it when you are signed out or offline.
   bearer elsewhere.
 - TLS certificates are validated against Mozilla's root set, embedded in the binary. There is no
   option to turn validation off.
+- `authproxy update` sends no token anywhere. It downloads only over HTTPS from `github.com` and GitHub's
+  release-asset hosts, following at most five redirects and only between those hosts. It replaces a binary only
+  after the SHA-256 from the release's `SHA256SUMS` matches and the new binary prints the expected version. It
+  never overwrites a Homebrew or cargo install (it runs their own command instead), never asks for `sudo`, and
+  refuses a directory it can't write.
 
 Report vulnerabilities privately, as described in the
 [security policy](https://github.com/getauthproxy/cli/security/policy).
