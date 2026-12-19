@@ -10,6 +10,17 @@
 //!   - tokens live ONLY in this file; never another path, never a URL, never
 //!     printed (see `httpcore::redact`).
 //!   - one file holds per-environment slots so prod and staging never clobber.
+//!   - every read-modify-write of the file, and every refresh, runs under an exclusive
+//!     advisory lock on `credentials.lock` (`lock_credentials`): the AS rotates refresh
+//!     tokens and revokes the whole chain when one is reused, so two processes must never
+//!     both spend the same refresh token (`authproxy auth print-access-token` makes the CLI a
+//!     credential source for other tools, e.g. the Terraform provider).
+//!
+//! File format (`credentials.json`). Version 1: `{ "version": 1, "envs": { "<env>": <creds> } }`.
+//! Version 2 adds named profiles in a separate top-level map, so a CLI that only knows
+//! version 1 still reads (and keeps) the default profile and leaves the rest alone:
+//! `{ "version": 2, "envs": { "<env>": <creds> }, "profiles": { "<env>": { "<name>": <creds> } } }`.
+//! The profile `default` is always the `envs.<env>` slot.
 
 use crate::config::EnvName;
 use crate::json::{self, num_from_i64, Json};
@@ -18,6 +29,28 @@ use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// The profile used when none is named: the version-1 `envs.<env>` slot.
+pub const DEFAULT_PROFILE: &str = "default";
+
+/// How long a command waits for another process holding the sign-in lock. Above the worst case of
+/// one refresh (15 s connect + 20 s I/O, `tls.rs`), so a waiter never times out behind a refresh
+/// that is still going.
+pub const LOCK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A profile name: 1–32 of `a-z 0-9 _ -`, starting with a letter or digit. `true` and `false` are
+/// reserved: the argument parser turns a bare `--profile` / `--no-profile` into them.
+pub fn valid_profile(name: &str) -> bool {
+    let b = name.as_bytes();
+    name != "true"
+        && name != "false"
+        && !b.is_empty()
+        && b.len() <= 32
+        && b[0].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
+}
 
 const DIR_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
@@ -155,6 +188,24 @@ fn read_store() -> Json {
     }
 }
 
+/// The store before a write: like `read_store`, but a file that exists and can't be read or parsed is an
+/// error, not an empty store, so a save never wipes the sign-ins it couldn't read.
+fn read_store_for_write() -> io::Result<Json> {
+    let path = credentials_path();
+    let raw = match fs::read_to_string(&path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(read_store()),
+        Err(e) => return Err(e),
+    };
+    match json::parse(&raw) {
+        Ok(v) if v.get("envs").map(|e| e.is_object()).unwrap_or(false) => Ok(v),
+        _ => Err(io::Error::other(format!(
+            "{} can't be read: fix or delete it, then run `authproxy login`",
+            path.display()
+        ))),
+    }
+}
+
 /// Write the store atomically with `0600`. The temp file is created with the
 /// restrictive mode up-front (O_CREAT|O_EXCL), fsync'd, chmod'd again to defeat a
 /// permissive umask, then renamed over the target.
@@ -182,33 +233,96 @@ fn write_store(store: &Json) -> io::Result<()> {
     write_result
 }
 
-/// Load the cached credentials for an environment, or `None`.
-pub fn load_credentials(env: &EnvName) -> Option<Credentials> {
-    let store = read_store();
-    let envs = store.get("envs")?;
-    let slot = envs.get(env.as_str())?;
-    Credentials::from_json(slot)
+/// The slot of one environment + profile in a parsed store.
+fn get_slot<'a>(store: &'a Json, env: &str, profile: &str) -> Option<&'a Json> {
+    if profile == DEFAULT_PROFILE {
+        store.get("envs")?.get(env)
+    } else {
+        store.get("profiles")?.get(env)?.get(profile)
+    }
 }
 
-/// Persist (replace) the credentials for an environment.
-pub fn save_credentials(env: &EnvName, creds: &Credentials) -> io::Result<()> {
-    let mut store = read_store();
-    set_env_slot(&mut store, env.as_str(), Some(creds.to_json()));
+/// Load the cached credentials for an environment and profile, or `None`.
+pub fn load_credentials(env: &EnvName, profile: &str) -> Option<Credentials> {
+    let store = read_store();
+    Credentials::from_json(get_slot(&store, env.as_str(), profile)?)
+}
+
+/// Persist (replace) the credentials for an environment and profile, under the lock.
+pub fn save_credentials(env: &EnvName, profile: &str, creds: &Credentials) -> io::Result<()> {
+    let lock = lock_credentials(LOCK_TIMEOUT)?;
+    save_credentials_locked(&lock, env, profile, creds)
+}
+
+/// `save_credentials` for a caller that already holds the lock (a refresh).
+pub fn save_credentials_locked(
+    _lock: &CredentialsLock,
+    env: &EnvName,
+    profile: &str,
+    creds: &Credentials,
+) -> io::Result<()> {
+    let mut store = read_store_for_write()?;
+    set_slot(&mut store, env.as_str(), profile, Some(creds.to_json()))?;
     write_store(&store)
 }
 
-/// Remove the cached credentials for an environment. Returns what was removed.
-pub fn clear_credentials(env: &EnvName) -> io::Result<Option<Credentials>> {
-    let mut store = read_store();
-    let existing = store
-        .get("envs")
-        .and_then(|e| e.get(env.as_str()))
-        .and_then(Credentials::from_json);
+/// Remove the cached credentials for an environment and profile, under the lock. Returns
+/// what was removed.
+pub fn clear_credentials(env: &EnvName, profile: &str) -> io::Result<Option<Credentials>> {
+    let _lock = lock_credentials(LOCK_TIMEOUT)?;
+    let mut store = read_store_for_write()?;
+    let existing = get_slot(&store, env.as_str(), profile).and_then(Credentials::from_json);
     if existing.is_some() {
-        set_env_slot(&mut store, env.as_str(), None);
+        set_slot(&mut store, env.as_str(), profile, None)?;
         write_store(&store)?;
     }
     Ok(existing)
+}
+
+/// An exclusive hold on `credentials.lock`; released when dropped (or when the process
+/// exits: it is an OS advisory lock on an open file, never a file whose presence is the lock).
+#[derive(Debug)]
+pub struct CredentialsLock {
+    _file: fs::File,
+}
+
+pub fn lock_path() -> PathBuf {
+    config_dir().join("credentials.lock")
+}
+
+/// Take the exclusive sign-in lock, waiting up to `timeout` for another process.
+pub fn lock_credentials(timeout: Duration) -> io::Result<CredentialsLock> {
+    let dir = ensure_dir()?;
+    let path = dir.join("credentials.lock");
+    if let Ok(st) = fs::symlink_metadata(&path) {
+        if st.file_type().is_symlink() || !st.is_file() {
+            return Err(io::Error::other(format!(
+                "Refusing to use a lock that is not a regular file: {}",
+                path.display()
+            )));
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    opts.mode(FILE_MODE);
+    let file = opts.open(&path)?;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(CredentialsLock { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => {
+                if start.elapsed() >= timeout {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Another authproxy process holds the sign-in lock (credentials.lock). Retry in a moment.",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
 }
 
 /// Octal permission bits of the credential file (for diagnostics/tests), or None.
@@ -251,6 +365,56 @@ fn set_mode(path: &Path, mode: u32) {
     {
         let _ = (path, mode);
     }
+}
+
+/// Set (or remove, with `None`) one environment + profile slot. A named profile lives under
+/// `profiles.<env>.<name>` and marks the file version 2.
+fn set_slot(store: &mut Json, env: &str, profile: &str, value: Option<Json>) -> io::Result<()> {
+    if profile == DEFAULT_PROFILE {
+        set_env_slot(store, env, value);
+        return Ok(());
+    }
+    let malformed =
+        || io::Error::other("credentials.json has a malformed `profiles` entry: fix or delete it");
+    let Json::Obj(top) = store else {
+        return Err(malformed());
+    };
+    let has_value = value.is_some();
+    if !top.iter().any(|(k, _)| k == "profiles") {
+        if !has_value {
+            return Ok(());
+        }
+        top.push(("profiles".into(), Json::Obj(vec![])));
+    }
+    let Some((_, Json::Obj(envs))) = top.iter_mut().find(|(k, _)| k == "profiles") else {
+        return Err(malformed());
+    };
+    if !envs.iter().any(|(ek, _)| ek == env) {
+        if !has_value {
+            return Ok(());
+        }
+        envs.push((env.to_string(), Json::Obj(vec![])));
+    }
+    let Some((_, Json::Obj(names))) = envs.iter_mut().find(|(ek, _)| ek == env) else {
+        return Err(malformed());
+    };
+    names.retain(|(nk, _)| nk != profile);
+    if let Some(val) = value {
+        names.push((profile.to_string(), val));
+    }
+    // No empty maps left behind once the last profile goes.
+    let env_empty = names.is_empty();
+    if env_empty {
+        envs.retain(|(ek, _)| ek != env);
+    }
+    if envs.is_empty() {
+        top.retain(|(k, _)| k != "profiles");
+    }
+    if has_value {
+        top.retain(|(k, _)| k != "version");
+        top.insert(0, ("version".into(), num_from_i64(2)));
+    }
+    Ok(())
 }
 
 fn set_env_slot(store: &mut Json, env: &str, value: Option<Json>) {
@@ -348,12 +512,196 @@ mod tests {
     }
 
     #[test]
+    fn named_profiles_are_separate_and_leave_the_v1_slot_alone() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            save_credentials(&EnvName::Prod, DEFAULT_PROFILE, &creds()).unwrap();
+            let mut work = creds();
+            work.access_token = "ap_at_work".into();
+            save_credentials(&EnvName::Prod, "work", &work).unwrap();
+            assert_eq!(
+                load_credentials(&EnvName::Prod, DEFAULT_PROFILE),
+                Some(creds())
+            );
+            assert_eq!(load_credentials(&EnvName::Prod, "work"), Some(work.clone()));
+            assert_eq!(load_credentials(&EnvName::Staging, "work"), None);
+
+            // On disk: the default stays where a version-1 CLI reads it; the profile is apart.
+            let raw = json::parse(&fs::read_to_string(credentials_path()).unwrap()).unwrap();
+            assert_eq!(raw.get("version").and_then(Json::as_i64), Some(2));
+            assert_eq!(
+                raw.get("envs")
+                    .and_then(|e| e.get("prod"))
+                    .and_then(|p| p.get_str("accessToken")),
+                Some("ap_at_secret")
+            );
+            assert_eq!(
+                raw.get("profiles")
+                    .and_then(|p| p.get("prod"))
+                    .and_then(|p| p.get("work"))
+                    .and_then(|w| w.get_str("accessToken")),
+                Some("ap_at_work")
+            );
+
+            assert_eq!(
+                clear_credentials(&EnvName::Prod, "work").unwrap(),
+                Some(work)
+            );
+            assert_eq!(load_credentials(&EnvName::Prod, "work"), None);
+            assert_eq!(
+                load_credentials(&EnvName::Prod, DEFAULT_PROFILE),
+                Some(creds())
+            );
+        });
+    }
+
+    #[test]
+    fn reads_a_version_1_file_as_the_default_profile() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            ensure_dir().unwrap();
+            let v1 = r#"{"version":1,"envs":{"staging":{"clientId":"ap_client_1","accessToken":"ap_at_v1","refreshToken":"ap_rt_v1","scope":"dashboard:read","expiresAt":1000,"resource":"https://dash.staging.authproxy.app","asBase":"https://staging.authproxy.app","apiBase":"https://dash.staging.authproxy.app"}}}"#;
+            fs::write(credentials_path(), v1).unwrap();
+            let c = load_credentials(&EnvName::Staging, DEFAULT_PROFILE).unwrap();
+            assert_eq!(c.access_token, "ap_at_v1");
+            assert_eq!(load_credentials(&EnvName::Staging, "work"), None);
+        });
+    }
+
+    #[test]
+    fn a_version_1_writer_keeps_named_profiles() {
+        // What an older CLI does: rewrite `envs.<env>` and keep the rest of the object.
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            save_credentials(&EnvName::Prod, "work", &creds()).unwrap();
+            let mut store = read_store();
+            set_env_slot(&mut store, "prod", Some(creds().to_json()));
+            write_store(&store).unwrap();
+            assert_eq!(load_credentials(&EnvName::Prod, "work"), Some(creds()));
+        });
+    }
+
+    #[test]
+    fn profile_names() {
+        for ok in ["default", "work", "ci-staging", "a", "acme_2"] {
+            assert!(valid_profile(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "Work",
+            "-x",
+            "_x",
+            "a b",
+            "a/b",
+            "../x",
+            &"x".repeat(33),
+        ] {
+            assert!(!valid_profile(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_lock_file_is_private() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            drop(lock_credentials(Duration::from_secs(1)).unwrap());
+            let mode = fs::metadata(lock_path()).unwrap().mode() & 0o777;
+            assert_eq!(mode & 0o077, 0);
+        });
+    }
+
+    #[test]
+    fn the_lock_outlasts_a_refresh() {
+        // A waiter (Terraform) must not time out behind a refresh that is still within its own limits.
+        assert!(LOCK_TIMEOUT > crate::tls::CONNECT_TIMEOUT + crate::tls::IO_TIMEOUT);
+    }
+
+    #[test]
+    fn concurrent_saves_to_different_profiles_lose_nothing() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            ensure_dir().unwrap();
+            let names: Vec<String> = (0..12).map(|i| format!("p{i}")).collect();
+            let barrier = std::sync::Barrier::new(names.len());
+            std::thread::scope(|scope| {
+                for n in &names {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        let mut c = creds();
+                        c.access_token = format!("ap_at_{n}");
+                        barrier.wait();
+                        save_credentials(&EnvName::Prod, n, &c).unwrap();
+                    });
+                }
+            });
+            for n in &names {
+                assert_eq!(
+                    load_credentials(&EnvName::Prod, n).map(|c| c.access_token),
+                    Some(format!("ap_at_{n}")),
+                    "{n} was lost"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_save_never_wipes_a_file_it_cannot_read() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            ensure_dir().unwrap();
+            fs::write(credentials_path(), "{ not json").unwrap();
+            let err = save_credentials(&EnvName::Prod, "work", &creds()).unwrap_err();
+            assert!(err.to_string().contains("can't be read"), "{err}");
+            assert_eq!(
+                fs::read_to_string(credentials_path()).unwrap(),
+                "{ not json"
+            );
+            assert!(clear_credentials(&EnvName::Prod, DEFAULT_PROFILE).is_err());
+        });
+    }
+
+    #[test]
+    fn a_malformed_profiles_entry_is_an_error_not_a_silent_no_op() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            ensure_dir().unwrap();
+            fs::write(
+                credentials_path(),
+                r#"{"version":2,"envs":{},"profiles":[]}"#,
+            )
+            .unwrap();
+            assert!(save_credentials(&EnvName::Prod, "work", &creds()).is_err());
+            fs::write(
+                credentials_path(),
+                r#"{"version":2,"envs":{},"profiles":{"prod":"x"}}"#,
+            )
+            .unwrap();
+            assert!(save_credentials(&EnvName::Prod, "work", &creds()).is_err());
+        });
+    }
+
+    #[test]
+    fn removing_the_last_profile_leaves_no_empty_map() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            save_credentials(&EnvName::Prod, "work", &creds()).unwrap();
+            clear_credentials(&EnvName::Prod, "work").unwrap();
+            let raw = fs::read_to_string(credentials_path()).unwrap();
+            assert!(!raw.contains("profiles"), "{raw}");
+        });
+    }
+
+    #[test]
     fn round_trips_credentials() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
-            assert_eq!(load_credentials(&EnvName::Prod), None);
-            save_credentials(&EnvName::Prod, &creds()).unwrap();
-            assert_eq!(load_credentials(&EnvName::Prod), Some(creds()));
+            assert_eq!(load_credentials(&EnvName::Prod, DEFAULT_PROFILE), None);
+            save_credentials(&EnvName::Prod, DEFAULT_PROFILE, &creds()).unwrap();
+            assert_eq!(
+                load_credentials(&EnvName::Prod, DEFAULT_PROFILE),
+                Some(creds())
+            );
         });
     }
 
@@ -361,21 +709,25 @@ mod tests {
     fn separate_prod_and_staging_slots() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
-            save_credentials(&EnvName::Prod, &creds()).unwrap();
+            save_credentials(&EnvName::Prod, DEFAULT_PROFILE, &creds()).unwrap();
             let mut staging = creds();
             staging.access_token = "ap_at_staging".into();
-            save_credentials(&EnvName::Staging, &staging).unwrap();
+            save_credentials(&EnvName::Staging, DEFAULT_PROFILE, &staging).unwrap();
             assert_eq!(
-                load_credentials(&EnvName::Prod).unwrap().access_token,
+                load_credentials(&EnvName::Prod, DEFAULT_PROFILE)
+                    .unwrap()
+                    .access_token,
                 "ap_at_secret"
             );
             assert_eq!(
-                load_credentials(&EnvName::Staging).unwrap().access_token,
+                load_credentials(&EnvName::Staging, DEFAULT_PROFILE)
+                    .unwrap()
+                    .access_token,
                 "ap_at_staging"
             );
-            clear_credentials(&EnvName::Prod).unwrap();
-            assert_eq!(load_credentials(&EnvName::Prod), None);
-            assert!(load_credentials(&EnvName::Staging).is_some());
+            clear_credentials(&EnvName::Prod, DEFAULT_PROFILE).unwrap();
+            assert_eq!(load_credentials(&EnvName::Prod, DEFAULT_PROFILE), None);
+            assert!(load_credentials(&EnvName::Staging, DEFAULT_PROFILE).is_some());
         });
     }
 
@@ -384,7 +736,7 @@ mod tests {
     fn file_0600_dir_0700() {
         let _g = env_lock();
         with_temp_config_dir(|dir| {
-            save_credentials(&EnvName::Prod, &creds()).unwrap();
+            save_credentials(&EnvName::Prod, DEFAULT_PROFILE, &creds()).unwrap();
             assert_eq!(credentials_file_mode(), Some(0o600));
             let dir_mode = fs::metadata(dir).unwrap().mode() & 0o777;
             assert_eq!(dir_mode & 0o077, 0); // no group/other bits
@@ -397,9 +749,15 @@ mod tests {
     fn clear_returns_removed_and_is_idempotent() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
-            save_credentials(&EnvName::Prod, &creds()).unwrap();
-            assert_eq!(clear_credentials(&EnvName::Prod).unwrap(), Some(creds()));
-            assert_eq!(clear_credentials(&EnvName::Prod).unwrap(), None);
+            save_credentials(&EnvName::Prod, DEFAULT_PROFILE, &creds()).unwrap();
+            assert_eq!(
+                clear_credentials(&EnvName::Prod, DEFAULT_PROFILE).unwrap(),
+                Some(creds())
+            );
+            assert_eq!(
+                clear_credentials(&EnvName::Prod, DEFAULT_PROFILE).unwrap(),
+                None
+            );
         });
     }
 
@@ -407,9 +765,9 @@ mod tests {
     fn tolerates_corrupt_store() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
-            save_credentials(&EnvName::Prod, &creds()).unwrap();
+            save_credentials(&EnvName::Prod, DEFAULT_PROFILE, &creds()).unwrap();
             fs::write(credentials_path(), "not json").unwrap();
-            assert_eq!(load_credentials(&EnvName::Prod), None);
+            assert_eq!(load_credentials(&EnvName::Prod, DEFAULT_PROFILE), None);
         });
     }
 
@@ -417,14 +775,22 @@ mod tests {
     fn no_stray_temp_files() {
         let _g = env_lock();
         with_temp_config_dir(|dir| {
-            save_credentials(&EnvName::Prod, &creds()).unwrap();
+            save_credentials(&EnvName::Prod, DEFAULT_PROFILE, &creds()).unwrap();
             let only = fs::read_to_string(credentials_path()).unwrap();
             assert!(only.contains("ap_at_secret"));
-            let entries: Vec<String> = fs::read_dir(dir)
+            let mut entries: Vec<String> = fs::read_dir(dir)
                 .unwrap()
                 .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
                 .collect();
-            assert_eq!(entries, vec!["credentials.json".to_string()]);
+            entries.sort();
+            // The lock file stays (an OS lock on an open file, empty): never a temp file.
+            assert_eq!(
+                entries,
+                vec![
+                    "credentials.json".to_string(),
+                    "credentials.lock".to_string()
+                ]
+            );
         });
     }
 }

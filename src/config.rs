@@ -38,6 +38,8 @@ pub struct EnvConfig {
     pub api_base: String,
     /// RFC 8707 audience the token is bound to (= the dashboard origin).
     pub resource: String,
+    /// The named sign-in to use (`--profile`, `AUTHPROXY_PROFILE`; `default` otherwise).
+    pub profile: String,
 }
 
 fn prod() -> EnvConfig {
@@ -46,6 +48,7 @@ fn prod() -> EnvConfig {
         as_base: "https://authproxy.app".into(),
         api_base: "https://dash.authproxy.app".into(),
         resource: "https://dash.authproxy.app".into(),
+        profile: crate::store::DEFAULT_PROFILE.into(),
     }
 }
 
@@ -55,21 +58,41 @@ fn staging() -> EnvConfig {
         as_base: "https://staging.authproxy.app".into(),
         api_base: "https://dash.staging.authproxy.app".into(),
         resource: "https://dash.staging.authproxy.app".into(),
+        profile: crate::store::DEFAULT_PROFILE.into(),
     }
 }
 
 /// Resolve the active environment config. `--staging` (or `AUTHPROXY_ENV=staging`)
-/// selects staging; prod is the default.
+/// selects staging; prod is the default. `--profile <name>` (or `AUTHPROXY_PROFILE`) selects
+/// a named sign-in within it; `default` otherwise.
 ///
 /// Origins can be overridden by `AUTHPROXY_AS_BASE` / `AUTHPROXY_API_BASE` /
 /// `AUTHPROXY_RESOURCE` (test/dev only). This is the ONLY way to point the CLI at
 /// a non-AuthProxy host — a property the security model relies on.
-pub fn resolve_env(staging_flag: bool) -> Result<EnvConfig, AppError> {
+pub fn resolve_env(staging_flag: bool, profile_flag: Option<&str>) -> Result<EnvConfig, AppError> {
     let env_var = env::var("AUTHPROXY_ENV")
         .unwrap_or_default()
         .to_ascii_lowercase();
     let use_staging = staging_flag || env_var == "staging";
-    let base = if use_staging { staging() } else { prod() };
+    let mut base = if use_staging { staging() } else { prod() };
+    let profile = match profile_flag {
+        Some(p) => p.to_string(),
+        None => env::var("AUTHPROXY_PROFILE")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| crate::store::DEFAULT_PROFILE.to_string()),
+    };
+    if profile_flag.is_some() && (profile == "true" || profile == "false") {
+        return Err(AppError::Usage(
+            "--profile needs a name, e.g. --profile work".into(),
+        ));
+    }
+    if !crate::store::valid_profile(&profile) {
+        return Err(AppError::Usage(format!(
+            "invalid profile name {profile:?}: use 1-32 lowercase letters, digits, '_' or '-' (not true or false)"
+        )));
+    }
+    base.profile = profile;
 
     let as_base = env::var("AUTHPROXY_AS_BASE").ok();
     let api_base = env::var("AUTHPROXY_API_BASE").ok();
@@ -80,6 +103,7 @@ pub fn resolve_env(staging_flag: bool) -> Result<EnvConfig, AppError> {
             as_base: normalize_origin(&as_base.unwrap_or_else(|| base.as_base.clone()))?,
             api_base: normalize_origin(&api_base.unwrap_or_else(|| base.api_base.clone()))?,
             resource: normalize_origin(&resource.unwrap_or_else(|| base.resource.clone()))?,
+            profile: base.profile.clone(),
         });
     }
     Ok(base)

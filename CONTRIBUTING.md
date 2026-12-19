@@ -18,7 +18,7 @@ file covers this repository.
 
 ## Development
 
-You need Rust 1.85 or newer (the MSRV, checked in CI) and, for `make deny`,
+You need Rust 1.89 or newer (the MSRV, checked in CI) and, for `make deny`,
 [cargo-deny](https://github.com/EmbarkStudios/cargo-deny).
 
 ```bash

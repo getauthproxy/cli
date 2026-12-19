@@ -31,6 +31,21 @@ pub const DOCKER_EXAMPLE: &str = "docker run -d --restart unless-stopped -e AUTH
 pub const EXIT_NOT_FOUND: i32 = 127;
 
 /// True when `argv` (without the program name) asks for the tunnel shortcut.
+/// The connector (0.3.0) reads only the default sign-in, so a profile asked for here would be
+/// ignored silently: refuse it.
+pub fn profile_refusal(args: &[String], profile_env: Option<&str>) -> Option<String> {
+    let flag = args
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--profile" || a.starts_with("--profile="));
+    let env = profile_env.is_some_and(|p| !p.is_empty() && p != crate::store::DEFAULT_PROFILE);
+    (flag || env).then(|| {
+        "error: `authproxy tunnel` uses your default sign-in for now (the connector doesn't read profiles yet): \
+         remove --profile / unset AUTHPROXY_PROFILE"
+            .to_string()
+    })
+}
+
 pub fn is_tunnel_invocation(argv: &[String]) -> bool {
     argv.first().map(String::as_str) == Some("tunnel")
 }
@@ -109,6 +124,10 @@ pub fn install_help() -> String {
 /// Run the tunnel shortcut with the arguments after `tunnel`, and return the exit code to use.
 /// On Unix a successful `exec` never returns.
 pub fn run(args: &[String], err: &dyn Fn(&str)) -> i32 {
+    if let Some(msg) = profile_refusal(args, std::env::var("AUTHPROXY_PROFILE").ok().as_deref()) {
+        err(&msg);
+        return 2;
+    }
     let path_var = std::env::var_os("PATH");
     let Some(connector) = find_in_path(path_var.as_deref(), &is_runnable_file) else {
         err(&install_help());
@@ -145,6 +164,19 @@ pub(crate) fn run_connector(connector: &Path, args: &[String], err: &dyn Fn(&str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_profile_is_refused_for_the_tunnel() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(profile_refusal(&a(&["run", "acme/x", "--profile", "work"]), None).is_some());
+        assert!(profile_refusal(&a(&["run", "--profile=work"]), None).is_some());
+        assert!(profile_refusal(&a(&["run", "acme/x"]), Some("work")).is_some());
+        assert!(profile_refusal(&a(&["run", "acme/x"]), Some("default")).is_none());
+        assert!(profile_refusal(&a(&["run", "acme/x"]), Some("")).is_none());
+        assert!(profile_refusal(&a(&["run", "acme/x"]), None).is_none());
+        // After `--`, arguments belong to the local app, not to us.
+        assert!(profile_refusal(&a(&["run", "--", "--profile"]), None).is_none());
+    }
+
     use super::*;
     use std::ffi::OsString;
 
