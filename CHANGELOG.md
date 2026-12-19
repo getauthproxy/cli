@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/getauthproxy/cli/compare/v0.4.0...v0.5.0) - 2026-12-19
+
 ### Added
 
-- `authproxy auth print-access-token [--format json]`: a valid access token from your sign-in for other tools (the Terraform provider, scripts), refreshed when needed, never prompting (exit 4 without a sign-in).
+- `authproxy auth print-access-token [--format json]` ([#12](https://github.com/getauthproxy/cli/pull/12)): a valid access token from your sign-in for other tools (the Terraform provider, scripts), refreshed when needed, never prompting (exit 4 without a sign-in).
 - `--profile <name>` (and `AUTHPROXY_PROFILE`): named sign-ins next to the default one (`authproxy login --profile work`). `credentials.json` becomes format version 2: profiles live in a separate `profiles` map, the default stays in the version-1 slot, so older CLIs keep working. `true` and `false` are reserved, and a bare `--profile` is a usage error. `authproxy share` and `authproxy tunnel` refuse a named profile for now: the connector reads only the default sign-in (profile support in the connector is a follow-up).
 - Exit code `5`: a temporary failure while refreshing (AuthProxy unreachable, a 5xx or a non-OAuth answer). Retry; it is not a reason to sign in again (that stays `4`).
 
