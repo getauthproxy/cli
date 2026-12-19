@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/getauthproxy/cli/compare/v0.4.0...v0.5.0) - 2026-12-19
+
+### Added
+
+- auth print-access-token, named profiles and a lock around refreshes ([#12](https://github.com/getauthproxy/cli/pull/12))
+
 ### Added
 
 - `authproxy auth print-access-token [--format json]`: a valid access token from your sign-in for other tools (the Terraform provider, scripts), refreshed when needed, never prompting (exit 4 without a sign-in).
