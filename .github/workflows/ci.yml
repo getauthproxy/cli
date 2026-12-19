@@ -20,7 +20,7 @@ jobs:
   rust:
     uses: getauthproxy/.github/.github/workflows/rust-ci.yml@8051d398a2ded75648eb525265fedcbab42c4b3c # v1.1.0
     with:
-      msrv: "1.85"
+      msrv: "1.89"
       static-bin: authproxy
     permissions:
       contents: read

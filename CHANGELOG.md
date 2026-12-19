@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `authproxy auth print-access-token [--format json]`: a valid access token from your sign-in for other tools (the Terraform provider, scripts), refreshed when needed, never prompting (exit 4 without a sign-in).
+- `--profile <name>` (and `AUTHPROXY_PROFILE`): named sign-ins next to the default one (`authproxy login --profile work`). `credentials.json` becomes format version 2: profiles live in a separate `profiles` map, the default stays in the version-1 slot, so older CLIs keep working.
+
+### Fixed
+
+- Two commands refreshing at the same moment could both send the same refresh token, which makes AuthProxy revoke the whole sign-in. Refreshes and writes now run under an exclusive lock (`credentials.lock`), and the CLI re-reads the session under it before refreshing.
+
+### Changed
+
+- The minimum supported Rust version is 1.89 (for the standard library's file locks).
+
 ## [0.4.0](https://github.com/getauthproxy/cli/compare/v0.3.0...v0.4.0) - 2026-12-18
 
 ### Added

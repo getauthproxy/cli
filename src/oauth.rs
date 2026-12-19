@@ -298,6 +298,7 @@ mod tests {
             as_base: "https://authproxy.app".into(),
             api_base: "https://dash.authproxy.app".into(),
             resource: "https://dash.authproxy.app".into(),
+            profile: "default".into(),
         }
     }
 

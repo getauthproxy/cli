@@ -60,8 +60,15 @@ pub fn run(argv: &[String], deps: &Deps) -> i32 {
     let parsed = args::parse_args(&argv);
     let flags = &parsed.flags;
 
-    let env = match config::resolve_env(args::has_flag(flags, "staging")) {
+    let env = match config::resolve_env(
+        args::has_flag(flags, "staging"),
+        args::flag_value(flags, "profile", None),
+    ) {
         Ok(e) => e,
+        Err(AppError::Usage(m)) => {
+            (deps.err)(&format!("error: {m}"));
+            return 2;
+        }
         Err(e) => {
             (deps.err)(&format!("fatal: {e}"));
             return 1;
@@ -98,6 +105,7 @@ pub fn run(argv: &[String], deps: &Deps) -> i32 {
         Some("login") => cmd_login(&env, flags, &http, deps),
         Some("logout") => cmd_logout(&env, &http, deps),
         Some("status") => cmd_status(&env, json, deps),
+        Some("auth") => cmd_auth(&env, &positionals[1..], flags, &http, deps),
         Some("share") => cmd_share(&env, &argv, &http, deps),
         Some("version") => {
             (deps.out)(&version_string());
@@ -190,7 +198,7 @@ fn cmd_login(env: &EnvConfig, flags: &Flags, http: &Http, deps: &Deps) -> Result
     }
 
     // Reuse a previously-registered device client for this env if we have one.
-    let existing = store::load_credentials(&env.name);
+    let existing = store::load_credentials(&env.name, &env.profile);
     let mut client_id = match existing.as_ref().map(|c| c.client_id.clone()) {
         Some(id) => id,
         None => oauth::register_device_client(http, env)?.client_id,
@@ -251,7 +259,7 @@ fn cmd_login(env: &EnvConfig, flags: &Flags, http: &Http, deps: &Deps) -> Result
         as_base: env.as_base.clone(),
         api_base: env.api_base.clone(),
     };
-    store::save_credentials(&env.name, &creds).map_err(AppError::from)?;
+    store::save_credentials(&env.name, &env.profile, &creds).map_err(AppError::from)?;
 
     (deps.out)("");
     (deps.out)(&format!(
@@ -267,7 +275,7 @@ fn cmd_login(env: &EnvConfig, flags: &Flags, http: &Http, deps: &Deps) -> Result
 }
 
 fn cmd_logout(env: &EnvConfig, http: &Http, deps: &Deps) -> Result<i32, AppError> {
-    let creds = store::clear_credentials(&env.name).map_err(AppError::from)?;
+    let creds = store::clear_credentials(&env.name, &env.profile).map_err(AppError::from)?;
     let creds = match creds {
         None => {
             (deps.out)(&format!("Not logged in to {}.", env.name.as_str()));
@@ -284,9 +292,72 @@ fn cmd_logout(env: &EnvConfig, http: &Http, deps: &Deps) -> Result<i32, AppError
     Ok(0)
 }
 
+/// `authproxy auth print-access-token`: a valid access token for another tool (the Terraform
+/// provider, a script), the `gcloud auth print-access-token` model. It refreshes under the
+/// sign-in lock when needed, so this CLI stays the only writer of the rotating refresh chain.
+/// It never asks a question: without a usable sign-in it exits 4 with the message.
+fn cmd_auth(
+    env: &EnvConfig,
+    rest: &[String],
+    flags: &Flags,
+    http: &Http,
+    deps: &Deps,
+) -> Result<i32, AppError> {
+    match rest.first().map(String::as_str) {
+        Some("print-access-token") if rest.len() == 1 => {}
+        Some("print-access-token") => {
+            return Err(AppError::Usage(
+                "print-access-token takes no arguments".into(),
+            ))
+        }
+        Some(other) => {
+            return Err(AppError::Usage(format!(
+                "unknown command `auth {}`: use `authproxy auth print-access-token`",
+                sanitize(other)
+            )))
+        }
+        None => {
+            return Err(AppError::Usage(
+                "missing command: use `authproxy auth print-access-token`".into(),
+            ))
+        }
+    }
+    let format = if args::has_flag(flags, "json") {
+        "json"
+    } else {
+        args::flag_value(flags, "format", Some("text")).unwrap_or("text")
+    };
+    if format != "text" && format != "json" {
+        return Err(AppError::Usage(format!(
+            "--format must be text or json, not {:?}",
+            sanitize(format)
+        )));
+    }
+    let creds = session::get_valid_credentials(http, env, (deps.now_ms)())?;
+    if format == "json" {
+        let o = vec![
+            ("accessToken".to_string(), Json::Str(creds.access_token)),
+            ("expiresAt".to_string(), num_from_i64(creds.expires_at)),
+            ("scope".to_string(), Json::Str(creds.scope)),
+            ("apiBase".to_string(), Json::Str(creds.api_base)),
+            ("asBase".to_string(), Json::Str(creds.as_base)),
+            ("resource".to_string(), Json::Str(creds.resource)),
+            (
+                "environment".to_string(),
+                Json::Str(env.name.as_str().into()),
+            ),
+            ("profile".to_string(), Json::Str(env.profile.clone())),
+        ];
+        (deps.out)(&Json::Obj(o).to_compact());
+    } else {
+        (deps.out)(&creds.access_token);
+    }
+    Ok(0)
+}
+
 /// `authproxy status`: the saved session, without a network call.
 fn cmd_status(env: &EnvConfig, json: bool, deps: &Deps) -> Result<i32, AppError> {
-    let creds = store::load_credentials(&env.name);
+    let creds = store::load_credentials(&env.name, &env.profile);
     if json {
         let mut o = vec![
             ("signedIn".to_string(), Json::Bool(creds.is_some())),
@@ -295,6 +366,7 @@ fn cmd_status(env: &EnvConfig, json: bool, deps: &Deps) -> Result<i32, AppError>
                 Json::Str(env.name.as_str().into()),
             ),
             ("apiBase".to_string(), Json::Str(env.api_base.clone())),
+            ("profile".to_string(), Json::Str(env.profile.clone())),
         ];
         if let Some(c) = &creds {
             o.push(("scope".into(), Json::Str(c.scope.clone())));
@@ -337,6 +409,7 @@ fn cmd_status(env: &EnvConfig, json: bool, deps: &Deps) -> Result<i32, AppError>
 
 const GLOBAL_FLAGS: &[&str] = &[
     "staging",
+    "profile",
     "prod",
     "json",
     "verbose",
@@ -949,7 +1022,8 @@ mod tests {
             assert!(printed.contains("BCDF-GHJK"));
             assert!(printed.contains("https://authproxy.app/_as/device"));
 
-            let creds = store::load_credentials(&config::EnvName::Prod).unwrap();
+            let creds =
+                store::load_credentials(&config::EnvName::Prod, store::DEFAULT_PROFILE).unwrap();
             assert_eq!(creds.access_token, "ap_at_live");
             assert_eq!(creds.scope, "dashboard:read offline_access");
             #[cfg(unix)]
@@ -978,7 +1052,12 @@ mod tests {
     fn lists_sites_with_bearer_and_table() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
-            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            store::save_credentials(
+                &config::EnvName::Prod,
+                store::DEFAULT_PROFILE,
+                &future_creds(),
+            )
+            .unwrap();
             let c = cap();
             let code = run_with(
                 &["sites", "list", "--org", "acme"],
@@ -1019,7 +1098,12 @@ mod tests {
     fn json_flag_prints_raw() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
-            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            store::save_credentials(
+                &config::EnvName::Prod,
+                store::DEFAULT_PROFILE,
+                &future_creds(),
+            )
+            .unwrap();
             let c = cap();
             let code = run_with(
                 &["sites", "list", "--org", "acme", "--json"],
@@ -1052,7 +1136,8 @@ mod tests {
         with_temp_config_dir(|_| {
             let mut creds = future_creds();
             creds.scope = "dashboard:read offline_access".into();
-            store::save_credentials(&config::EnvName::Prod, &creds).unwrap();
+            store::save_credentials(&config::EnvName::Prod, store::DEFAULT_PROFILE, &creds)
+                .unwrap();
             let c = cap();
             let code = run_with(
                 &[
@@ -1093,7 +1178,12 @@ mod tests {
     fn api_401_reports_relogin() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
-            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            store::save_credentials(
+                &config::EnvName::Prod,
+                store::DEFAULT_PROFILE,
+                &future_creds(),
+            )
+            .unwrap();
             let c = cap();
             let code = run_with(
                 &["sites", "list", "--org", "acme"],
@@ -1120,7 +1210,12 @@ mod tests {
     fn refuses_token_when_origins_differ() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
-            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            store::save_credentials(
+                &config::EnvName::Prod,
+                store::DEFAULT_PROFILE,
+                &future_creds(),
+            )
+            .unwrap();
             std::env::set_var("AUTHPROXY_API_BASE", "https://evil.example");
             let c = cap();
             let code = run_with(&["sites", "list", "--org", "acme"], vec![], &c);
@@ -1135,7 +1230,12 @@ mod tests {
     fn strips_control_sequences_from_output() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
-            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            store::save_credentials(
+                &config::EnvName::Prod,
+                store::DEFAULT_PROFILE,
+                &future_creds(),
+            )
+            .unwrap();
             let c = cap();
             let body = "{\"sites\":[{\"slug\":\"evil\u{1b}]52;c;x\u{07}\",\"enabled\":1}]}";
             let code = run_with(
@@ -1176,7 +1276,12 @@ mod tests {
     fn errors_on_missing_required_flag() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
-            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            store::save_credentials(
+                &config::EnvName::Prod,
+                store::DEFAULT_PROFILE,
+                &future_creds(),
+            )
+            .unwrap();
             let c = cap();
             let code = run_with(
                 &["sites", "list"],
@@ -1196,7 +1301,12 @@ mod tests {
     fn logout_revokes_and_clears() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
-            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            store::save_credentials(
+                &config::EnvName::Prod,
+                store::DEFAULT_PROFILE,
+                &future_creds(),
+            )
+            .unwrap();
             let c = cap();
             let code = run_with(
                 &["logout"],
@@ -1204,7 +1314,9 @@ mod tests {
                 &c,
             );
             assert_eq!(code, 0);
-            assert!(store::load_credentials(&config::EnvName::Prod).is_none());
+            assert!(
+                store::load_credentials(&config::EnvName::Prod, store::DEFAULT_PROFILE).is_none()
+            );
             let revoked: Vec<String> = c
                 .requests
                 .borrow()
@@ -1222,7 +1334,12 @@ mod tests {
     fn top_level_help_lists_groups_only() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
-            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            store::save_credentials(
+                &config::EnvName::Prod,
+                store::DEFAULT_PROFILE,
+                &future_creds(),
+            )
+            .unwrap();
             for argv in [&[][..], &["help"][..], &["--help"][..]] {
                 let c = cap();
                 assert_eq!(run_with(argv, vec![manifest_route()], &c), 0);
@@ -1241,7 +1358,12 @@ mod tests {
     fn group_help_forms_agree() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
-            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            store::save_credentials(
+                &config::EnvName::Prod,
+                store::DEFAULT_PROFILE,
+                &future_creds(),
+            )
+            .unwrap();
             let mut outputs = Vec::new();
             for argv in [
                 &["sites", "help"][..],
@@ -1263,7 +1385,12 @@ mod tests {
     fn command_help_forms_agree() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
-            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            store::save_credentials(
+                &config::EnvName::Prod,
+                store::DEFAULT_PROFILE,
+                &future_creds(),
+            )
+            .unwrap();
             let mut outputs = Vec::new();
             for argv in [
                 &["sites", "create", "--help"][..],
@@ -1285,7 +1412,12 @@ mod tests {
     fn unknown_names_suggest_the_closest() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
-            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            store::save_credentials(
+                &config::EnvName::Prod,
+                store::DEFAULT_PROFILE,
+                &future_creds(),
+            )
+            .unwrap();
             let c = cap();
             assert_eq!(run_with(&["sitez", "list"], vec![manifest_route()], &c), 2);
             let err = c.err.borrow().join("\n");
@@ -1309,7 +1441,12 @@ mod tests {
     fn legacy_names_still_run_with_a_note() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
-            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            store::save_credentials(
+                &config::EnvName::Prod,
+                store::DEFAULT_PROFILE,
+                &future_creds(),
+            )
+            .unwrap();
             let c = cap();
             let code = run_with(
                 &["site", "access-logs", "--org", "acme", "--slug", "blog"],
@@ -1338,7 +1475,12 @@ mod tests {
     fn help_json_lists_every_command() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
-            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            store::save_credentials(
+                &config::EnvName::Prod,
+                store::DEFAULT_PROFILE,
+                &future_creds(),
+            )
+            .unwrap();
             let c = cap();
             assert_eq!(run_with(&["help", "--json"], vec![manifest_route()], &c), 0);
             let parsed = json::parse(&c.out.borrow().join("\n")).unwrap();
@@ -1402,7 +1544,7 @@ mod tests {
     fn signed_out_help_uses_the_saved_manifest() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
-            let env = config::resolve_env(false).unwrap();
+            let env = config::resolve_env(false, None).unwrap();
             let stale = Json::Obj(vec![
                 ("fetchedAt".into(), num_from_i64(0)),
                 ("doc".into(), json::parse(sample_manifest_str()).unwrap()),
@@ -1424,7 +1566,7 @@ mod tests {
     fn signed_out_bare_group_uses_the_saved_manifest_too() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
-            let env = config::resolve_env(false).unwrap();
+            let env = config::resolve_env(false, None).unwrap();
             let stale = Json::Obj(vec![
                 ("fetchedAt".into(), num_from_i64(0)),
                 ("doc".into(), json::parse(sample_manifest_str()).unwrap()),
@@ -1499,7 +1641,9 @@ mod tests {
                                                 // …so stdout is exactly the command's JSON.
             let parsed = json::parse(&c.out.borrow().join("\n")).unwrap();
             assert!(parsed.get("sites").is_some());
-            assert!(store::load_credentials(&config::EnvName::Prod).is_some());
+            assert!(
+                store::load_credentials(&config::EnvName::Prod, store::DEFAULT_PROFILE).is_some()
+            );
         });
     }
 
@@ -1524,7 +1668,8 @@ mod tests {
             let mut creds = future_creds();
             creds.refresh_token = None;
             creds.expires_at = 0;
-            store::save_credentials(&config::EnvName::Prod, &creds).unwrap();
+            store::save_credentials(&config::EnvName::Prod, store::DEFAULT_PROFILE, &creds)
+                .unwrap();
 
             let c = cap();
             assert_eq!(run_with(&["sites", "list", "--org", "acme"], vec![], &c), 4);
@@ -1552,7 +1697,12 @@ mod tests {
             assert_eq!(run_with(&["status"], vec![], &c), 4);
             assert!(c.err.borrow().join("\n").contains("not signed in"));
 
-            store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+            store::save_credentials(
+                &config::EnvName::Prod,
+                store::DEFAULT_PROFILE,
+                &future_creds(),
+            )
+            .unwrap();
             let c = cap();
             assert_eq!(run_with(&["status"], vec![], &c), 0);
             let out = c.out.borrow().join("\n");
@@ -1599,7 +1749,12 @@ mod tests {
         json::parse(r.body.as_deref().unwrap_or("null")).unwrap()
     }
     fn signed_in() {
-        store::save_credentials(&config::EnvName::Prod, &future_creds()).unwrap();
+        store::save_credentials(
+            &config::EnvName::Prod,
+            store::DEFAULT_PROFILE,
+            &future_creds(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1664,6 +1819,7 @@ mod tests {
         with_temp_config_dir(|_| {
             store::save_credentials(
                 &config::EnvName::Staging,
+                store::DEFAULT_PROFILE,
                 &Credentials {
                     resource: "https://dash.staging.authproxy.app".into(),
                     as_base: "https://staging.authproxy.app".into(),
@@ -2337,6 +2493,152 @@ mod tests {
             let out = c.out.borrow().join("\n");
             assert!(out.contains("then --rm removes the share"));
             assert!(!out.contains("the URL stays yours"));
+        });
+    }
+
+    #[test]
+    fn auth_print_access_token_prints_the_bare_token() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            store::save_credentials(
+                &config::EnvName::Prod,
+                store::DEFAULT_PROFILE,
+                &future_creds(),
+            )
+            .unwrap();
+            let c = cap();
+            assert_eq!(run_with(&["auth", "print-access-token"], vec![], &c), 0);
+            assert_eq!(c.out.borrow().join("\n"), "ap_at_live");
+            assert!(
+                c.requests.borrow().is_empty(),
+                "a fresh token needs no request"
+            );
+        });
+    }
+
+    #[test]
+    fn auth_print_access_token_json_names_the_origin_env_and_profile() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let mut work = future_creds();
+            work.access_token = "ap_at_work".into();
+            store::save_credentials(&config::EnvName::Prod, "work", &work).unwrap();
+            store::save_credentials(
+                &config::EnvName::Prod,
+                store::DEFAULT_PROFILE,
+                &future_creds(),
+            )
+            .unwrap();
+            let c = cap();
+            let code = run_with(
+                &[
+                    "auth",
+                    "print-access-token",
+                    "--format",
+                    "json",
+                    "--profile",
+                    "work",
+                ],
+                vec![],
+                &c,
+            );
+            assert_eq!(code, 0);
+            let out = json::parse(&c.out.borrow().join("")).unwrap();
+            assert_eq!(out.get_str("accessToken"), Some("ap_at_work"));
+            assert_eq!(out.get_str("apiBase"), Some("https://dash.authproxy.app"));
+            assert_eq!(out.get_str("environment"), Some("prod"));
+            assert_eq!(out.get_str("profile"), Some("work"));
+            assert_eq!(
+                out.get("expiresAt").and_then(Json::as_i64),
+                Some(work.expires_at)
+            );
+        });
+    }
+
+    #[test]
+    fn auth_print_access_token_without_a_sign_in_exits_4_and_never_asks() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let c = cap();
+            c.answers.borrow_mut().push(Some("y".into()));
+            assert_eq!(
+                run_with(
+                    &["auth", "print-access-token", "--profile", "ci"],
+                    vec![],
+                    &c
+                ),
+                4
+            );
+            assert!(c.out.borrow().is_empty(), "nothing on stdout");
+            assert!(c.prompts.borrow().is_empty(), "no question");
+            assert!(c.err.borrow().join("\n").to_lowercase().contains("login"));
+        });
+    }
+
+    #[test]
+    fn auth_usage_errors_exit_2() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let c = cap();
+            assert_eq!(run_with(&["auth"], vec![], &c), 2);
+            assert_eq!(run_with(&["auth", "token"], vec![], &c), 2);
+            assert_eq!(
+                run_with(&["auth", "print-access-token", "extra"], vec![], &c),
+                2
+            );
+            assert_eq!(
+                run_with(
+                    &["auth", "print-access-token", "--format", "yaml"],
+                    vec![],
+                    &c
+                ),
+                2
+            );
+            assert_eq!(
+                run_with(&["status", "--profile", "Bad Name"], vec![], &c),
+                2
+            );
+            assert!(c.out.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn profile_is_a_global_flag_not_an_api_parameter() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let mut work = future_creds();
+            work.access_token = "ap_at_work".into();
+            store::save_credentials(&config::EnvName::Prod, "work", &work).unwrap();
+            let c = cap();
+            let code = run_with(
+                &["sites", "list", "--org", "acme", "--profile", "work"],
+                vec![
+                    (
+                        "GET https://dash.authproxy.app/api/_manifest",
+                        200,
+                        sample_manifest_str().to_string(),
+                    ),
+                    (
+                        "GET https://dash.authproxy.app/api/acme/sites",
+                        200,
+                        r#"{"sites":[]}"#.to_string(),
+                    ),
+                ],
+                &c,
+            );
+            assert_eq!(code, 0);
+            let reqs = c.requests.borrow();
+            let sites = reqs
+                .iter()
+                .find(|r| r.url.contains("/api/acme/sites"))
+                .unwrap();
+            assert!(!sites.url.contains("profile"), "{}", sites.url);
+            let auth = sites
+                .headers
+                .iter()
+                .find(|(k, _)| k == "Authorization")
+                .map(|(_, v)| v.clone());
+            assert_eq!(auth.as_deref(), Some("Bearer ap_at_work"));
         });
     }
 }

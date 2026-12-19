@@ -45,13 +45,15 @@ pub const BUILTINS: &[Builtin] = &[
         name: "login",
         summary: "Sign in to AuthProxy in your browser",
         section: Section::GetStarted,
-        help: "Usage: authproxy login [--read-only] [--scope \"<scopes>\"]\n\n\
+        help: "Usage: authproxy login [--read-only] [--scope \"<scopes>\"] [--profile <name>]\n\n\
                Signs in with the OAuth device grant: it prints a URL and a code, you approve in\n\
                your browser, and the session is saved for the next commands.\n\n\
                Flags\n  \
                --read-only          Ask only for read access (dashboard:read).\n  \
                --scope \"<scopes>\"   Ask for these scopes. The default is\n                       \
-               \"dashboard:read dashboard:write offline_access\".",
+               \"dashboard:read dashboard:write offline_access\".\n  \
+               --profile <name>     Save it as a named sign-in, next to the default one (for\n                       \
+               several accounts or orgs). Other commands pick it with --profile.",
     },
     Builtin {
         name: "status",
@@ -68,6 +70,20 @@ pub const BUILTINS: &[Builtin] = &[
         section: Section::GetStarted,
         help: "Usage: authproxy logout\n\n\
                Revokes the saved tokens and deletes them from this computer.",
+    },
+    Builtin {
+        name: "auth",
+        summary: "Print an access token for another tool (e.g. Terraform)",
+        section: Section::Other,
+        help: "Usage: authproxy auth print-access-token [--format text|json] [--staging] [--profile <name>]\n\n\
+               Prints a valid access token from your saved sign-in, refreshing it if needed, for tools\n\
+               that call AuthProxy as you (the Terraform provider, scripts). It never asks a question:\n\
+               without a sign-in it exits 4; run `authproxy login` first.\n\n\
+               Flags\n  \
+               --format json   Print {accessToken, expiresAt, scope, apiBase, asBase, resource,\n                  \
+               environment, profile} on one line instead of the bare token.\n  \
+               --profile <n>   A named sign-in (`authproxy login --profile <n>`).\n\n\
+               The token is a secret: don't log it or paste it anywhere.",
     },
     Builtin {
         name: "share",
@@ -127,6 +143,10 @@ pub fn builtin(name: &str) -> Option<&'static Builtin> {
 const GLOBAL_FLAGS_HELP: &[(&str, &str)] = &[
     ("--json", "Print the raw JSON response"),
     ("--staging", "Use AuthProxy's staging environment"),
+    (
+        "--profile <name>",
+        "Use a named sign-in (also AUTHPROXY_PROFILE)",
+    ),
     ("--verbose", "Log requests to stderr (tokens are redacted)"),
     ("--no-input", "Never ask a question (also when CI is set)"),
 ];

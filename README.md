@@ -92,7 +92,7 @@ crates linked into the binary).
 
 ### From source
 
-With Rust 1.85 or newer:
+With Rust 1.89 or newer:
 
 ```bash
 cargo install --locked --git https://github.com/getauthproxy/cli authproxy
@@ -152,6 +152,22 @@ stderr with the new one; they will be removed in a later release.
 | `--no-input` | Never ask a question; fail instead (also when `CI` is set). |
 | `--version` | Print the CLI version. |
 | `--staging` | Target AuthProxy's staging environment instead of production (used to develop AuthProxy itself). |
+| `--profile <name>` | Use a named sign-in (`authproxy login --profile <name>`), for several accounts or orgs. Also `AUTHPROXY_PROFILE`. |
+
+### Tokens for other tools: `authproxy auth print-access-token`
+
+Tools that call AuthProxy as you (the Terraform provider, scripts) get a token from your sign-in instead of
+storing one, like `gcloud auth print-access-token`:
+
+```sh
+authproxy auth print-access-token                  # the bare access token
+authproxy auth print-access-token --format json    # {accessToken, expiresAt, scope, apiBase, ...}
+authproxy auth print-access-token --profile work --staging
+```
+
+It refreshes the token when needed and never asks a question: without a sign-in it exits `4`. Refreshes
+run under a lock (`credentials.lock`), so several commands at once never spend the same refresh token
+(AuthProxy revokes the whole sign-in when one is reused).
 
 Help and other human output is plain text when stdout is not a terminal or `NO_COLOR` is set,
 and wraps to the terminal width (`COLUMNS` overrides it).
@@ -230,7 +246,10 @@ find the connector (otherwise both exit with the connector's own code).
 ### Files
 
 The session lives in `~/.config/authproxy/credentials.json` (`$XDG_CONFIG_HOME` is honoured;
-`%APPDATA%\authproxy` on Windows). `AUTHPROXY_CONFIG_DIR` overrides the directory. The last
+`%APPDATA%\authproxy` on Windows). `AUTHPROXY_CONFIG_DIR` overrides the directory. Named profiles live
+in the same file (format version 2; the default profile stays where version 1 put it), and
+`credentials.lock` next to it serializes refreshes. Other tools should call
+`authproxy auth print-access-token` rather than read the file: its format is not a public interface. The last
 manifest is cached next to it (`manifest-prod.json`): commands reuse it for five minutes, and help
 falls back to it when you are signed out or offline.
 

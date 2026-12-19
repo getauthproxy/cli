@@ -73,6 +73,7 @@ const SHARE_FLAGS: &[&str] = &[
     "open",
     // Global flags, read by `cli::run`.
     "staging",
+    "profile",
     "json",
     "verbose",
     "help",
