@@ -16,8 +16,8 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const IO_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn ioerr(msg: impl Into<String>) -> io::Error {
     io::Error::other(msg.into())

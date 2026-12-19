@@ -136,6 +136,10 @@ pub fn run(argv: &[String], deps: &Deps) -> i32 {
             (deps.err)(&format!("error: {m}"));
             1
         }
+        Err(AppError::Transient(m)) => {
+            (deps.err)(&format!("error: {m}"));
+            5
+        }
     }
 }
 
@@ -173,6 +177,15 @@ fn ensure_session(env: &EnvConfig, http: &Http, deps: &Deps) -> Result<Credentia
 // --------------------------------------------------------------------------
 
 fn cmd_share(env: &EnvConfig, argv: &[String], http: &Http, deps: &Deps) -> Result<i32, AppError> {
+    // The connector (0.3.0) reads only the default sign-in: a share made as another profile would
+    // connect its tunnel with the default account's token. Refused until the connector has profiles.
+    if env.profile != store::DEFAULT_PROFILE {
+        return Err(AppError::Usage(format!(
+            "`authproxy share` uses your default sign-in for now (the connector doesn't read profiles yet): \
+             run it without --profile (profile {:?} was asked, also by AUTHPROXY_PROFILE)",
+            env.profile
+        )));
+    }
     let creds = ensure_session(env, http, deps)?;
     let sd = ShareDeps {
         out: deps.out,
@@ -2639,6 +2652,95 @@ mod tests {
                 .find(|(k, _)| k == "Authorization")
                 .map(|(_, v)| v.clone());
             assert_eq!(auth.as_deref(), Some("Bearer ap_at_work"));
+        });
+    }
+
+    #[test]
+    fn a_bare_profile_flag_is_a_usage_error_not_a_profile_named_true() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            for argv in [
+                vec!["status", "--json", "--profile"],
+                vec!["status", "--json", "--no-profile"],
+                vec!["login", "--profile"],
+                vec!["auth", "print-access-token", "--profile"],
+            ] {
+                let c = cap();
+                assert_eq!(run_with(&argv, vec![], &c), 2, "{argv:?}");
+                assert!(c.requests.borrow().is_empty(), "{argv:?}");
+                assert!(
+                    c.err.borrow().join("\n").contains("--profile needs a name"),
+                    "{argv:?}"
+                );
+            }
+            assert!(!store::credentials_path().exists(), "nothing saved");
+        });
+    }
+
+    #[test]
+    fn share_with_a_named_profile_is_refused_before_anything_runs() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let mut work = future_creds();
+            work.access_token = "ap_at_work".into();
+            store::save_credentials(&config::EnvName::Prod, "work", &work).unwrap();
+            let c = cap();
+            assert_eq!(
+                run_with(&["share", "3000", "--profile", "work"], vec![], &c),
+                2
+            );
+            assert!(c.requests.borrow().is_empty());
+            assert!(
+                c.host.started.borrow().is_empty(),
+                "the connector didn't start"
+            );
+            assert!(c.err.borrow().join("\n").contains("default sign-in"));
+        });
+    }
+
+    #[test]
+    fn a_temporary_refresh_failure_exits_5_and_keeps_the_sign_in() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let mut expired = future_creds();
+            expired.expires_at = 0;
+            store::save_credentials(&config::EnvName::Prod, store::DEFAULT_PROFILE, &expired)
+                .unwrap();
+            for (status, body) in [
+                (503u16, "<html>Bad gateway</html>"),
+                (500, r#"{"error":"server_error"}"#),
+                (502, ""),
+            ] {
+                let c = cap();
+                let code = run_with(
+                    &["auth", "print-access-token"],
+                    vec![(
+                        "POST https://authproxy.app/_as/token",
+                        status,
+                        body.to_string(),
+                    )],
+                    &c,
+                );
+                assert_eq!(code, 5, "HTTP {status}");
+                assert!(c.out.borrow().is_empty());
+                assert!(c.err.borrow().join("\n").contains("Retry"), "HTTP {status}");
+            }
+            assert!(
+                store::load_credentials(&config::EnvName::Prod, store::DEFAULT_PROFILE).is_some()
+            );
+
+            // A real OAuth refusal is still "sign in again" (exit 4).
+            let c = cap();
+            let code = run_with(
+                &["auth", "print-access-token"],
+                vec![(
+                    "POST https://authproxy.app/_as/token",
+                    400,
+                    r#"{"error":"invalid_grant"}"#.to_string(),
+                )],
+                &c,
+            );
+            assert_eq!(code, 4);
         });
     }
 }

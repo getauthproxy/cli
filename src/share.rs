@@ -510,7 +510,10 @@ fn cmd_share(
 
 fn error_text(e: &AppError) -> String {
     match e {
-        AppError::Generic(m) | AppError::Usage(m) | AppError::Relogin(m) => m.clone(),
+        AppError::Generic(m)
+        | AppError::Usage(m)
+        | AppError::Relogin(m)
+        | AppError::Transient(m) => m.clone(),
         AppError::OAuth { message, .. } => message.clone(),
         AppError::NeedsLogin(r) => r.message().to_string(),
     }

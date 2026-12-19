@@ -10,11 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `authproxy auth print-access-token [--format json]`: a valid access token from your sign-in for other tools (the Terraform provider, scripts), refreshed when needed, never prompting (exit 4 without a sign-in).
-- `--profile <name>` (and `AUTHPROXY_PROFILE`): named sign-ins next to the default one (`authproxy login --profile work`). `credentials.json` becomes format version 2: profiles live in a separate `profiles` map, the default stays in the version-1 slot, so older CLIs keep working.
+- `--profile <name>` (and `AUTHPROXY_PROFILE`): named sign-ins next to the default one (`authproxy login --profile work`). `credentials.json` becomes format version 2: profiles live in a separate `profiles` map, the default stays in the version-1 slot, so older CLIs keep working. `true` and `false` are reserved, and a bare `--profile` is a usage error. `authproxy share` and `authproxy tunnel` refuse a named profile for now: the connector reads only the default sign-in (profile support in the connector is a follow-up).
+- Exit code `5`: a temporary failure while refreshing (AuthProxy unreachable, a 5xx or a non-OAuth answer). Retry; it is not a reason to sign in again (that stays `4`).
 
 ### Fixed
 
-- Two commands refreshing at the same moment could both send the same refresh token, which makes AuthProxy revoke the whole sign-in. Refreshes and writes now run under an exclusive lock (`credentials.lock`), and the CLI re-reads the session under it before refreshing.
+- Two commands refreshing at the same moment could both send the same refresh token, which makes AuthProxy revoke the whole sign-in. Refreshes and writes now run under an exclusive lock (`credentials.lock`, waited for up to 60 s), and the CLI re-reads the session under it before refreshing. Upgrade every copy of the CLI on a machine: 0.4.0 and older take no lock, so an old copy can still race a new one.
+- A `credentials.json` that exists but can't be read is no longer treated as empty before a save (which would drop the other sign-ins): the save fails and says to fix or delete the file.
 
 ### Changed
 

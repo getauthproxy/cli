@@ -34,13 +34,18 @@ use std::time::{Duration, Instant};
 /// The profile used when none is named: the version-1 `envs.<env>` slot.
 pub const DEFAULT_PROFILE: &str = "default";
 
-/// How long a command waits for another process holding the sign-in lock.
-pub const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a command waits for another process holding the sign-in lock. Above the worst case of
+/// one refresh (15 s connect + 20 s I/O, `tls.rs`), so a waiter never times out behind a refresh
+/// that is still going.
+pub const LOCK_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// A profile name: 1–32 of `a-z 0-9 _ -`, starting with a letter or digit.
+/// A profile name: 1–32 of `a-z 0-9 _ -`, starting with a letter or digit. `true` and `false` are
+/// reserved: the argument parser turns a bare `--profile` / `--no-profile` into them.
 pub fn valid_profile(name: &str) -> bool {
     let b = name.as_bytes();
-    !b.is_empty()
+    name != "true"
+        && name != "false"
+        && !b.is_empty()
         && b.len() <= 32
         && b[0].is_ascii_alphanumeric()
         && b.iter()
@@ -183,6 +188,24 @@ fn read_store() -> Json {
     }
 }
 
+/// The store before a write: like `read_store`, but a file that exists and can't be read or parsed is an
+/// error, not an empty store, so a save never wipes the sign-ins it couldn't read.
+fn read_store_for_write() -> io::Result<Json> {
+    let path = credentials_path();
+    let raw = match fs::read_to_string(&path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(read_store()),
+        Err(e) => return Err(e),
+    };
+    match json::parse(&raw) {
+        Ok(v) if v.get("envs").map(|e| e.is_object()).unwrap_or(false) => Ok(v),
+        _ => Err(io::Error::other(format!(
+            "{} can't be read: fix or delete it, then run `authproxy login`",
+            path.display()
+        ))),
+    }
+}
+
 /// Write the store atomically with `0600`. The temp file is created with the
 /// restrictive mode up-front (O_CREAT|O_EXCL), fsync'd, chmod'd again to defeat a
 /// permissive umask, then renamed over the target.
@@ -238,8 +261,8 @@ pub fn save_credentials_locked(
     profile: &str,
     creds: &Credentials,
 ) -> io::Result<()> {
-    let mut store = read_store();
-    set_slot(&mut store, env.as_str(), profile, Some(creds.to_json()));
+    let mut store = read_store_for_write()?;
+    set_slot(&mut store, env.as_str(), profile, Some(creds.to_json()))?;
     write_store(&store)
 }
 
@@ -247,10 +270,10 @@ pub fn save_credentials_locked(
 /// what was removed.
 pub fn clear_credentials(env: &EnvName, profile: &str) -> io::Result<Option<Credentials>> {
     let _lock = lock_credentials(LOCK_TIMEOUT)?;
-    let mut store = read_store();
+    let mut store = read_store_for_write()?;
     let existing = get_slot(&store, env.as_str(), profile).and_then(Credentials::from_json);
     if existing.is_some() {
-        set_slot(&mut store, env.as_str(), profile, None);
+        set_slot(&mut store, env.as_str(), profile, None)?;
         write_store(&store)?;
     }
     Ok(existing)
@@ -346,43 +369,52 @@ fn set_mode(path: &Path, mode: u32) {
 
 /// Set (or remove, with `None`) one environment + profile slot. A named profile lives under
 /// `profiles.<env>.<name>` and marks the file version 2.
-fn set_slot(store: &mut Json, env: &str, profile: &str, value: Option<Json>) {
+fn set_slot(store: &mut Json, env: &str, profile: &str, value: Option<Json>) -> io::Result<()> {
     if profile == DEFAULT_PROFILE {
         set_env_slot(store, env, value);
-        return;
+        return Ok(());
     }
-    if let Json::Obj(top) = store {
-        let has_value = value.is_some();
-        if !top.iter().any(|(k, _)| k == "profiles") {
-            top.push(("profiles".into(), Json::Obj(vec![])));
+    let malformed =
+        || io::Error::other("credentials.json has a malformed `profiles` entry: fix or delete it");
+    let Json::Obj(top) = store else {
+        return Err(malformed());
+    };
+    let has_value = value.is_some();
+    if !top.iter().any(|(k, _)| k == "profiles") {
+        if !has_value {
+            return Ok(());
         }
-        for (k, v) in top.iter_mut() {
-            if k != "profiles" {
-                continue;
-            }
-            if let Json::Obj(envs) = v {
-                if !envs.iter().any(|(ek, _)| ek == env) {
-                    envs.push((env.to_string(), Json::Obj(vec![])));
-                }
-                for (ek, ev) in envs.iter_mut() {
-                    if ek == env {
-                        if let Json::Obj(names) = ev {
-                            names.retain(|(nk, _)| nk != profile);
-                            if let Some(val) = value {
-                                names.push((profile.to_string(), val));
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-            break;
-        }
-        if has_value {
-            top.retain(|(k, _)| k != "version");
-            top.insert(0, ("version".into(), num_from_i64(2)));
-        }
+        top.push(("profiles".into(), Json::Obj(vec![])));
     }
+    let Some((_, Json::Obj(envs))) = top.iter_mut().find(|(k, _)| k == "profiles") else {
+        return Err(malformed());
+    };
+    if !envs.iter().any(|(ek, _)| ek == env) {
+        if !has_value {
+            return Ok(());
+        }
+        envs.push((env.to_string(), Json::Obj(vec![])));
+    }
+    let Some((_, Json::Obj(names))) = envs.iter_mut().find(|(ek, _)| ek == env) else {
+        return Err(malformed());
+    };
+    names.retain(|(nk, _)| nk != profile);
+    if let Some(val) = value {
+        names.push((profile.to_string(), val));
+    }
+    // No empty maps left behind once the last profile goes.
+    let env_empty = names.is_empty();
+    if env_empty {
+        envs.retain(|(ek, _)| ek != env);
+    }
+    if envs.is_empty() {
+        top.retain(|(k, _)| k != "profiles");
+    }
+    if has_value {
+        top.retain(|(k, _)| k != "version");
+        top.insert(0, ("version".into(), num_from_i64(2)));
+    }
+    Ok(())
 }
 
 fn set_env_slot(store: &mut Json, env: &str, value: Option<Json>) {
@@ -576,6 +608,87 @@ mod tests {
             drop(lock_credentials(Duration::from_secs(1)).unwrap());
             let mode = fs::metadata(lock_path()).unwrap().mode() & 0o777;
             assert_eq!(mode & 0o077, 0);
+        });
+    }
+
+    #[test]
+    fn the_lock_outlasts_a_refresh() {
+        // A waiter (Terraform) must not time out behind a refresh that is still within its own limits.
+        assert!(LOCK_TIMEOUT > crate::tls::CONNECT_TIMEOUT + crate::tls::IO_TIMEOUT);
+    }
+
+    #[test]
+    fn concurrent_saves_to_different_profiles_lose_nothing() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            ensure_dir().unwrap();
+            let names: Vec<String> = (0..12).map(|i| format!("p{i}")).collect();
+            let barrier = std::sync::Barrier::new(names.len());
+            std::thread::scope(|scope| {
+                for n in &names {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        let mut c = creds();
+                        c.access_token = format!("ap_at_{n}");
+                        barrier.wait();
+                        save_credentials(&EnvName::Prod, n, &c).unwrap();
+                    });
+                }
+            });
+            for n in &names {
+                assert_eq!(
+                    load_credentials(&EnvName::Prod, n).map(|c| c.access_token),
+                    Some(format!("ap_at_{n}")),
+                    "{n} was lost"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_save_never_wipes_a_file_it_cannot_read() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            ensure_dir().unwrap();
+            fs::write(credentials_path(), "{ not json").unwrap();
+            let err = save_credentials(&EnvName::Prod, "work", &creds()).unwrap_err();
+            assert!(err.to_string().contains("can't be read"), "{err}");
+            assert_eq!(
+                fs::read_to_string(credentials_path()).unwrap(),
+                "{ not json"
+            );
+            assert!(clear_credentials(&EnvName::Prod, DEFAULT_PROFILE).is_err());
+        });
+    }
+
+    #[test]
+    fn a_malformed_profiles_entry_is_an_error_not_a_silent_no_op() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            ensure_dir().unwrap();
+            fs::write(
+                credentials_path(),
+                r#"{"version":2,"envs":{},"profiles":[]}"#,
+            )
+            .unwrap();
+            assert!(save_credentials(&EnvName::Prod, "work", &creds()).is_err());
+            fs::write(
+                credentials_path(),
+                r#"{"version":2,"envs":{},"profiles":{"prod":"x"}}"#,
+            )
+            .unwrap();
+            assert!(save_credentials(&EnvName::Prod, "work", &creds()).is_err());
+        });
+    }
+
+    #[test]
+    fn removing_the_last_profile_leaves_no_empty_map() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            save_credentials(&EnvName::Prod, "work", &creds()).unwrap();
+            clear_credentials(&EnvName::Prod, "work").unwrap();
+            let raw = fs::read_to_string(credentials_path()).unwrap();
+            assert!(!raw.contains("profiles"), "{raw}");
         });
     }
 

@@ -258,8 +258,18 @@ pub fn refresh_access_token(
                 ("client_id", client_id),
             ]),
         )
-        .map_err(|e| AppError::Generic(e.to_string()))?;
+        .map_err(|e| {
+            AppError::Transient(format!(
+                "Couldn't reach AuthProxy to refresh your sign-in ({e}). Retry in a moment."
+            ))
+        })?;
     let access_token = body.get_str("access_token");
+    // A 5xx, or an answer that is no OAuth error (no `error`), is temporary: the sign-in may be fine.
+    if status >= 500 || (status != 200 && body.get_str("error").is_none()) {
+        return Err(AppError::Transient(format!(
+            "AuthProxy couldn't refresh your sign-in right now (HTTP {status}). Retry in a moment."
+        )));
+    }
     if status != 200 || access_token.is_none() {
         return Err(AppError::oauth(
             format!("Token refresh failed ({status}): {}", err_desc(&body)),

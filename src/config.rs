@@ -82,9 +82,14 @@ pub fn resolve_env(staging_flag: bool, profile_flag: Option<&str>) -> Result<Env
             .filter(|p| !p.is_empty())
             .unwrap_or_else(|| crate::store::DEFAULT_PROFILE.to_string()),
     };
+    if profile_flag.is_some() && (profile == "true" || profile == "false") {
+        return Err(AppError::Usage(
+            "--profile needs a name, e.g. --profile work".into(),
+        ));
+    }
     if !crate::store::valid_profile(&profile) {
         return Err(AppError::Usage(format!(
-            "invalid profile name {profile:?}: use 1-32 lowercase letters, digits, '_' or '-'"
+            "invalid profile name {profile:?}: use 1-32 lowercase letters, digits, '_' or '-' (not true or false)"
         )));
     }
     base.profile = profile;

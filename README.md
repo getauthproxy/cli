@@ -152,7 +152,7 @@ stderr with the new one; they will be removed in a later release.
 | `--no-input` | Never ask a question; fail instead (also when `CI` is set). |
 | `--version` | Print the CLI version. |
 | `--staging` | Target AuthProxy's staging environment instead of production (used to develop AuthProxy itself). |
-| `--profile <name>` | Use a named sign-in (`authproxy login --profile <name>`), for several accounts or orgs. Also `AUTHPROXY_PROFILE`. |
+| `--profile <name>` | Use a named sign-in (`authproxy login --profile <name>`), for several accounts or orgs. Also `AUTHPROXY_PROFILE`. Not yet for `share` and `tunnel` (the connector reads the default sign-in only). |
 
 ### Tokens for other tools: `authproxy auth print-access-token`
 
@@ -240,7 +240,8 @@ with `127`.
 ### Exit codes
 
 `0` success · `1` generic error · `2` usage error (including an unknown command) · `3` OAuth or permission error (for example, a
-write command with a read-only token) · `4` sign in first (not signed in, or the session expired) · `127` `authproxy tunnel` or `authproxy share` could not
+write command with a read-only token) · `4` sign in first (not signed in, or the session expired) · `5` temporary failure while
+refreshing the sign-in (retry) · `127` `authproxy tunnel` or `authproxy share` could not
 find the connector (otherwise both exit with the connector's own code).
 
 ### Files
