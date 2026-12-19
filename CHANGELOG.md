@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/getauthproxy/cli/compare/v0.3.0...v0.4.0) - 2026-12-18
+
+### Added
+
+- authproxy share <port>, share list, stop and rm ([#10](https://github.com/getauthproxy/cli/pull/10))
+
+### Other
+
+- install with Homebrew ([#6](https://github.com/getauthproxy/cli/pull/6))
+- make the macOS jobs best effort on pull requests ([#9](https://github.com/getauthproxy/cli/pull/9))
+
 ### Added
 
 - `authproxy share <port>`: share an app on this machine with named people behind a sign-in (`--allow`, `--reset-allow`, `--name`, `--org`, `--to`, `--rm`, `--no-open`), plus `share list`, `share stop` and `share rm`. Runs the connector as a child process. New dependency: `ctrlc` (SIGINT only), so `--rm` runs after Ctrl-C.
