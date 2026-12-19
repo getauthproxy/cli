@@ -61,6 +61,7 @@ fn main() {
         prompt: &prompt,
         term: Term::detect(no_input),
         host: &authproxy::share::SystemHost,
+        env: &|k: &str| std::env::var(k).ok(),
     };
 
     std::process::exit(run(&argv, &deps));

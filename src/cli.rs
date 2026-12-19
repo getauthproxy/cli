@@ -42,6 +42,9 @@ pub struct Deps<'a> {
     pub term: Term,
     /// Processes, the browser and the working directory (`authproxy share`).
     pub host: &'a dyn ProcessHost,
+    /// Environment variables the update notice reads (`CI`, `AUTHPROXY_NO_UPDATE_NOTICE`, install-method hints);
+    /// injected so tests don't depend on the runner's environment (CI sets `CI=true`).
+    pub env: &'a dyn Fn(&str) -> Option<String>,
 }
 
 /// Parse the CLI args and run. Returns a process exit code (0 = success).
@@ -159,7 +162,7 @@ pub fn run(argv: &[String], deps: &Deps) -> i32 {
         stderr_tty: deps.term.stderr_tty,
         json,
         command: positionals.first().map(String::as_str),
-        env: &|k: &str| std::env::var(k).ok(),
+        env: deps.env,
     };
     let exe = std::env::current_exe()
         .ok()
@@ -1005,6 +1008,8 @@ mod tests {
             prompt: &prompt,
             term: cap.term.get(),
             host: &cap.host,
+            // A clean environment: no `CI`, no silencing variable (the CI runner sets `CI=true`).
+            env: &|_: &str| None,
         };
         run(&argv, &deps)
     }
