@@ -8,13 +8,15 @@ file covers this repository.
 ## Ground rules
 
 - **No new dependencies without a strong reason.** The CLI is hand-written on the Rust standard
-  library; the only crates are the TLS stack (`rustls` with `ring`, `webpki-roots`). Discuss a new
+  library; the only crates are the TLS stack (`rustls` with `ring`, `webpki-roots`; `ring` is also used directly for
+  SHA-256 in `authproxy update`) and `ctrlc`. Discuss a new
   crate in an issue first. `deny.toml` bans OpenSSL, native-tls and aws-lc outright.
 - **No `unsafe`.** The crate sets `unsafe_code = "forbid"`.
 - **No per-route code.** Commands are generated from the server's OpenAPI manifest. If a feature
   needs knowledge of one specific API route, it belongs in the API, not in the CLI.
 - **Security invariants stay intact:** the bearer only goes to the configured origin, in a header;
-  no redirects are followed; tokens are never printed; TLS validation cannot be turned off.
+  no redirects are followed on API calls (`authproxy update` follows them only between GitHub's release hosts,
+  with no token); tokens are never printed; TLS validation cannot be turned off.
 
 ## Development
 

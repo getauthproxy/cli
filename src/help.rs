@@ -118,6 +118,12 @@ pub const BUILTINS: &[Builtin] = &[
                To share a local app with named people, see `authproxy share`.",
     },
     Builtin {
+        name: "update",
+        summary: "Update authproxy (and the connector) to the latest release",
+        section: Section::Other,
+        help: crate::update::HELP,
+    },
+    Builtin {
         name: "help",
         summary: "Show help for a group or a command",
         section: Section::Other,

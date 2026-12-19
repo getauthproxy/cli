@@ -6,6 +6,7 @@ use authproxy::httpcore::HttpRequest;
 use authproxy::term::Term;
 use authproxy::tls;
 use authproxy::tunnel;
+use authproxy::update;
 use std::io::{BufRead, Write};
 
 fn main() {
@@ -16,6 +17,14 @@ fn main() {
     if tunnel::is_tunnel_invocation(&argv) {
         let err = |s: &str| eprintln!("{s}");
         std::process::exit(tunnel::run(&argv[1..], &err));
+    }
+
+    let current_exe = std::env::current_exe().ok();
+    update::remove_stale_old_binary(current_exe.as_deref());
+
+    // `authproxy update` (ADR-071): no config, no sign-in, only GitHub and this machine.
+    if argv.first().map(String::as_str) == Some("update") {
+        std::process::exit(run_update(&argv[1..], current_exe));
     }
 
     let out = |s: &str| {
@@ -55,4 +64,46 @@ fn main() {
     };
 
     std::process::exit(run(&argv, &deps));
+}
+
+fn run_update(args: &[String], current_exe: Option<std::path::PathBuf>) -> i32 {
+    use authproxy::term::Term;
+    let out = |s: &str| println!("{s}");
+    let err = |s: &str| eprintln!("{s}");
+    let prompt = |question: &str| -> Option<String> {
+        eprint!("{question}");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        match std::io::stdin().lock().read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(line),
+        }
+    };
+    let get = |req: &HttpRequest| tls::transport(req);
+    let fetch = |req: &HttpRequest, max: usize| tls::fetch_bytes(req, max);
+    let env = |k: &str| std::env::var(k).ok();
+    let find_program = |name: &str| {
+        tunnel::find_program_in_path(
+            name,
+            std::env::var_os("PATH").as_deref(),
+            &tunnel::is_runnable_file,
+        )
+    };
+    let version = authproxy::config::cli_version();
+    let deps = update::UpdateDeps {
+        get: &get,
+        fetch: &fetch,
+        out: &out,
+        err: &err,
+        prompt: &prompt,
+        interactive: Term::detect(false).interactive,
+        env: &env,
+        current_exe,
+        cli_version: &version,
+        find_program: &find_program,
+        run: &update::system_run,
+        version_of: &update::system_version_of,
+        target: update::target_triple(update::running_under_rosetta()),
+    };
+    update::run(args, &deps)
 }
