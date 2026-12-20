@@ -173,9 +173,47 @@ pub fn cli_version() -> String {
     env::var("AUTHPROXY_CLI_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string())
 }
 
-/// The User-Agent sent on every request (a bare/default UA can trip the WAF).
-pub fn user_agent() -> String {
+/// Env vars that AI coding agents set for the commands they run. Any of them set (to anything but empty, `0` or
+/// `false`) adds `agent` to the User-Agent comment. `CURSOR_TRACE_ID` is left out on purpose: Cursor sets it in its
+/// integrated terminal for humans too.
+pub const AGENT_ENV_VARS: &[&str] = &[
+    "AI_AGENT",        // the generic one, set by several agents
+    "CLAUDECODE",      // Claude Code
+    "CLAUDE_CODE",     // Claude Code (older name)
+    "CURSOR_AGENT",    // Cursor's agent / cursor-agent CLI
+    "CODEX_SANDBOX",   // OpenAI Codex CLI
+    "GEMINI_CLI",      // Gemini CLI
+    "AUGMENT_AGENT",   // Augment
+    "OPENCODE_CLIENT", // opencode
+];
+
+/// The product token alone (`authproxy-cli/<version>`). Sent as is to third parties (GitHub, by `authproxy
+/// update`), which get no comment.
+pub fn product_token() -> String {
     format!("authproxy-cli/{}", cli_version())
+}
+
+/// The User-Agent sent to the AuthProxy origin on every request (a bare/default UA can trip the WAF):
+/// `authproxy-cli/<version> (<os>-<arch>[; ci][; agent])`, or the product token alone under `DO_NOT_TRACK`
+/// (ADR-072 §5, the README's "What the CLI sends").
+pub fn user_agent() -> String {
+    user_agent_with(&product_token(), &|k: &str| env::var(k).ok())
+}
+
+/// [`user_agent`] with the environment injected (tests).
+pub fn user_agent_with(product: &str, env: &dyn Fn(&str) -> Option<String>) -> String {
+    let set = |k: &str| crate::term::is_ci(env(k).as_deref());
+    if set("DO_NOT_TRACK") {
+        return product.to_string();
+    }
+    let mut comment = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    if set("CI") {
+        comment.push_str("; ci");
+    }
+    if AGENT_ENV_VARS.iter().any(|k| set(k)) {
+        comment.push_str("; agent");
+    }
+    format!("{product} ({comment})")
 }
 
 #[cfg(test)]
@@ -194,5 +232,93 @@ mod tests {
         );
         assert!(normalize_origin("http://evil.example").is_err());
         assert!(normalize_origin("ftp://x").is_err());
+    }
+
+    fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |k: &str| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    fn platform() -> String {
+        format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    #[test]
+    fn user_agent_carries_the_platform_by_default() {
+        let ua = user_agent_with("authproxy-cli/0.7.0", &env_of(&[]));
+        assert_eq!(ua, format!("authproxy-cli/0.7.0 ({})", platform()));
+    }
+
+    #[test]
+    fn user_agent_adds_ci_and_agent_in_that_order() {
+        let ua = user_agent_with(
+            "authproxy-cli/0.7.0",
+            &env_of(&[("CI", "true"), ("CLAUDECODE", "1")]),
+        );
+        assert_eq!(
+            ua,
+            format!("authproxy-cli/0.7.0 ({}; ci; agent)", platform())
+        );
+        let ua = user_agent_with("authproxy-cli/0.7.0", &env_of(&[("CI", "1")]));
+        assert_eq!(ua, format!("authproxy-cli/0.7.0 ({}; ci)", platform()));
+        let ua = user_agent_with("authproxy-cli/0.7.0", &env_of(&[("GEMINI_CLI", "1")]));
+        assert_eq!(ua, format!("authproxy-cli/0.7.0 ({}; agent)", platform()));
+    }
+
+    #[test]
+    fn every_agent_variable_marks_the_agent() {
+        for k in AGENT_ENV_VARS {
+            let env = move |n: &str| (n == *k).then(|| "1".to_string());
+            assert!(user_agent_with("p/1", &env).ends_with("; agent)"), "{k}");
+        }
+    }
+
+    #[test]
+    fn empty_zero_and_false_do_not_count() {
+        for v in ["", "0", "false", "FALSE"] {
+            let env = move |n: &str| (n == "CI" || n == "AI_AGENT").then(|| v.to_string());
+            assert_eq!(
+                user_agent_with("p/1", &env),
+                format!("p/1 ({})", platform()),
+                "{v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_trace_id_alone_is_not_an_agent() {
+        let ua = user_agent_with("p/1", &env_of(&[("CURSOR_TRACE_ID", "abc")]));
+        assert!(!ua.contains("agent"));
+    }
+
+    #[test]
+    fn do_not_track_drops_the_comment_but_keeps_name_and_version() {
+        let all = &[("DO_NOT_TRACK", "1"), ("CI", "true"), ("CLAUDECODE", "1")];
+        assert_eq!(
+            user_agent_with("authproxy-cli/0.7.0", &env_of(all)),
+            "authproxy-cli/0.7.0"
+        );
+        assert_eq!(
+            user_agent_with("p/1", &env_of(&[("DO_NOT_TRACK", "yes")])),
+            "p/1"
+        );
+        for v in ["", "0", "false"] {
+            let env = move |n: &str| (n == "DO_NOT_TRACK").then(|| v.to_string());
+            assert_eq!(
+                user_agent_with("p/1", &env),
+                format!("p/1 ({})", platform()),
+                "{v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn product_token_is_name_and_version() {
+        assert!(product_token().starts_with("authproxy-cli/"));
+        assert!(!product_token().contains(' '));
     }
 }

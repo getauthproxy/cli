@@ -301,6 +301,28 @@ falls back to it when you are signed out or offline. `update-notice.json` rememb
 Report vulnerabilities privately, as described in the
 [security policy](https://github.com/getauthproxy/cli/security/policy).
 
+### What the CLI sends
+
+The CLI has no telemetry: no analytics service, no usage pings, no identifier of its own. Besides the API calls you
+ask for, the only thing it tells the AuthProxy server about itself is its `User-Agent` header:
+
+```
+authproxy-cli/0.7.0 (macos-aarch64; ci; agent)
+```
+
+- `authproxy-cli/<version>`: always sent (the server's firewall refuses requests without a real User-Agent, and the
+  version tells AuthProxy which releases are still in use).
+- `<os>-<arch>`: the platform the binary was built for (`linux-x86_64`, `macos-aarch64`, `windows-x86_64`, …).
+- `ci`: present when the `CI` environment variable is set (to anything but empty, `0` or `false`).
+- `agent`: present when the CLI runs under an AI coding agent, detected from the environment variables those agents
+  set for the commands they run (`AI_AGENT`, `CLAUDECODE`, `CLAUDE_CODE`, `CURSOR_AGENT`, `CODEX_SANDBOX`,
+  `GEMINI_CLI`, `AUGMENT_AGENT`, `OPENCODE_CLIENT`; the list is in `src/config.rs`).
+
+AuthProxy reads it into its product analytics as a closed set of values (the tool, its `major.minor` version, the
+platform, `ci`, `agent`), never as the raw header; the
+[privacy policy](https://authproxy.app/privacy) covers it. Set `DO_NOT_TRACK=1` (any value but empty, `0` or `false`) to send `authproxy-cli/<version>` alone.
+`authproxy update` always sends `authproxy-cli/<version>` alone to GitHub.
+
 ### Pointing the CLI at another server
 
 `AUTHPROXY_AS_BASE`, `AUTHPROXY_API_BASE` and `AUTHPROXY_RESOURCE` point the CLI at a
