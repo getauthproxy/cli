@@ -398,8 +398,10 @@ pub fn plan_for(
     }
 }
 
+/// GitHub gets the product token only: the User-Agent comment is for the AuthProxy origin (README, "What the CLI
+/// sends").
 fn ua() -> String {
-    crate::config::user_agent()
+    crate::config::product_token()
 }
 
 /// The latest release's version, from the `releases/latest` redirect.
@@ -1205,6 +1207,15 @@ mod tests {
         fs::canonicalize(&d).unwrap()
     }
 
+    /// GitHub gets `authproxy-cli/<v>` only, never the User-Agent comment (platform, ci, agent).
+    fn assert_github_ua(req: &HttpRequest) {
+        let ua = header_of(&req.headers, "user-agent").expect("a User-Agent");
+        assert!(
+            ua.starts_with("authproxy-cli/") && !ua.contains(' '),
+            "{ua}"
+        );
+    }
+
     const TARGET: &str = "x86_64-unknown-linux-musl";
 
     impl World {
@@ -1300,6 +1311,7 @@ mod tests {
             .unwrap_or_else(|| w.dir.join(w.this.bin));
         let get = |req: &HttpRequest| -> io::Result<HttpResponse> {
             w.requested.borrow_mut().push(req.url.clone());
+            assert_github_ua(req);
             let routes = w.routes.borrow();
             let (status, headers, body) =
                 routes
@@ -1314,6 +1326,7 @@ mod tests {
         };
         let fetch = |req: &HttpRequest, max: usize| -> io::Result<BytesResponse> {
             w.requested.borrow_mut().push(req.url.clone());
+            assert_github_ua(req);
             // While downloading, the temp file is private (review of cli#14: no other user may write to it).
             #[cfg(unix)]
             for e in fs::read_dir(&w.dir).unwrap() {
