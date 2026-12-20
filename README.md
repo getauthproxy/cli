@@ -159,6 +159,13 @@ carries on. Without a terminal, with `--no-input`, or when `CI` is set, it never
 `You're not signed in. Run authproxy login to get started.` (or `Your session expired. …`) to
 stderr and exits with `4`.
 
+**Operator access (AuthProxy staff).** `authproxy login --operator` also asks for `dashboard:operator`, which gives an
+AuthProxy operator account read-only access to every customer organization (`authproxy orgs list` shows them with the
+role `operator`, and `--org <slug>` reads them like your own; a write answers that the organization is read-only). The
+CLI prints what the scope allows before the code, and the approval page names it. Only operator accounts can be granted
+it: anyone else gets a refusal and can sign in again without the flag. The CLI never asks for it otherwise, not even
+when it offers to sign you in again after an operator session expires (it reminds you of the flag instead).
+
 #### Renamed commands (v0.3)
 
 Before v0.3, multi-word resources were split at the first word: `authproxy identity

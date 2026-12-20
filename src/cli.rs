@@ -24,6 +24,28 @@ use crate::term::Term;
 use std::cell::Cell;
 
 const DEFAULT_SCOPE: &str = "dashboard:read dashboard:write offline_access";
+
+/// ADR-070 §12b: the scope that gives an AuthProxy operator read-only access to every customer organization. Never
+/// advertised by the server and never asked for unless `authproxy login --operator` says so.
+pub const OPERATOR_SCOPE: &str = "dashboard:operator";
+
+/// What the approval page says about the operator scope (the proxy's `SCOPE_DESCRIPTIONS`), shown before the code
+/// so the operator reads the same words in the terminal.
+pub const OPERATOR_CONSENT: &str = "Read every AuthProxy customer organization, end users' emails included, read-only (AuthProxy operator view). Only AuthProxy staff can grant it.";
+
+fn has_scope(scope: &str, wanted: &str) -> bool {
+    scope.split_whitespace().any(|s| s == wanted)
+}
+
+/// One line for a session that had operator access and has to be signed in again: the scope is never asked for
+/// unless `--operator` is typed, so the plain re-login below stays member-only (ADR-070 §12b).
+fn operator_relogin_hint(env: &EnvConfig, deps: &Deps) {
+    if store::load_credentials(&env.name, &env.profile)
+        .is_some_and(|c| has_scope(&c.scope, OPERATOR_SCOPE))
+    {
+        (deps.err)("Your previous session had operator access: run `authproxy login --operator` to get it back.");
+    }
+}
 const MANIFEST_TTL_MS: i128 = 5 * 60_000;
 
 /// Injectable side effects so the whole flow is unit-testable without network,
@@ -134,6 +156,9 @@ pub fn run(argv: &[String], deps: &Deps) -> i32 {
         Ok(code) => code,
         Err(AppError::NeedsLogin(reason)) => {
             (deps.err)(reason.message());
+            if reason == LoginReason::Expired {
+                operator_relogin_hint(&env, deps);
+            }
             4
         }
         Err(AppError::Relogin(m)) => {
@@ -192,6 +217,7 @@ fn ensure_session(env: &EnvConfig, http: &Http, deps: &Deps) -> Result<Credentia
     match session::get_valid_credentials(http, env, (deps.now_ms)()) {
         Err(AppError::NeedsLogin(reason)) if deps.term.interactive => {
             (deps.err)(reason.headline());
+            operator_relogin_hint(env, deps);
             let yes = (deps.prompt)("Sign in now? [Y/n] ")
                 .map(|a| matches!(a.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes"))
                 .unwrap_or(false);
@@ -244,12 +270,38 @@ fn cmd_share(env: &EnvConfig, argv: &[String], http: &Http, deps: &Deps) -> Resu
 // login / logout
 // --------------------------------------------------------------------------
 
+/// Under `--operator`, AuthProxy's refusal of the scope (`invalid_scope`, or `access_denied` from the approval page)
+/// says why instead of a bare OAuth code: only operator accounts can be granted it.
+fn operator_refusal(e: AppError, operator: bool) -> AppError {
+    match e.oauth_code() {
+        Some(code @ ("invalid_scope" | "access_denied")) if operator => {
+            let why = if code == "invalid_scope" {
+                "only AuthProxy operator accounts can be granted it"
+            } else {
+                "the request was denied, or this account is not an AuthProxy operator account"
+            };
+            AppError::oauth(
+                format!(
+                    "AuthProxy refused operator access (`{OPERATOR_SCOPE}`, {code}): {why}. Run `authproxy login` \
+                     without --operator to sign in to your own organizations."
+                ),
+                Some(code.to_string()),
+            )
+        }
+        _ => e,
+    }
+}
+
 fn cmd_login(env: &EnvConfig, flags: &Flags, http: &Http, deps: &Deps) -> Result<i32, AppError> {
     let mut scope = args::flag_value(flags, "scope", None)
         .map(|s| s.to_string())
         .unwrap_or_else(|| DEFAULT_SCOPE.to_string());
     if args::has_flag(flags, "read-only") {
         scope = "dashboard:read offline_access".to_string();
+    }
+    let operator = args::has_flag(flags, "operator");
+    if operator && !has_scope(&scope, OPERATOR_SCOPE) {
+        scope = format!("{scope} {OPERATOR_SCOPE}");
     }
 
     // Reuse a previously-registered device client for this env if we have one.
@@ -259,8 +311,17 @@ fn cmd_login(env: &EnvConfig, flags: &Flags, http: &Http, deps: &Deps) -> Result
         None => oauth::register_device_client(http, env)?.client_id,
     };
 
-    let device = oauth::request_device_authorization(http, env, &client_id, &scope)?;
+    let refused = |e: AppError| operator_refusal(e, operator);
+    let device =
+        oauth::request_device_authorization(http, env, &client_id, &scope).map_err(refused)?;
 
+    if operator {
+        (deps.out)("");
+        (deps.out)(&format!(
+            "Operator access (`{OPERATOR_SCOPE}`): {OPERATOR_CONSENT}"
+        ));
+        (deps.out)("The approval page names it too. Approve only if you are signing in as an AuthProxy operator.");
+    }
     (deps.out)("");
     (deps.out)("To sign in, open this URL in your browser and enter the code:");
     (deps.out)("");
@@ -286,17 +347,19 @@ fn cmd_login(env: &EnvConfig, flags: &Flags, http: &Http, deps: &Deps) -> Result
         Err(e) if e.oauth_code() == Some("invalid_grant") => {
             // A stale cached client id can cause invalid_grant; re-register once.
             let client = oauth::register_device_client(http, env)?;
-            let fresh = oauth::request_device_authorization(http, env, &client.client_id, &scope)?;
+            let fresh = oauth::request_device_authorization(http, env, &client.client_id, &scope)
+                .map_err(refused)?;
             (deps.out)(&format!(
                 "Code: {} at {}",
                 sanitize(&fresh.user_code),
                 sanitize(&fresh.verification_uri)
             ));
-            let t = oauth::poll_for_token(http, env, &client.client_id, &fresh, &hooks)?;
+            let t = oauth::poll_for_token(http, env, &client.client_id, &fresh, &hooks)
+                .map_err(refused)?;
             client_id = client.client_id;
             t
         }
-        Err(e) => return Err(e),
+        Err(e) => return Err(refused(e)),
     };
 
     let scope_granted = if token.scope.is_empty() {
@@ -323,6 +386,11 @@ fn cmd_login(env: &EnvConfig, flags: &Flags, http: &Http, deps: &Deps) -> Result
         env.api_base
     ));
     (deps.out)(&format!("Granted scope: {}", creds.scope));
+    if operator && !has_scope(&creds.scope, OPERATOR_SCOPE) {
+        (deps.err)(&format!(
+            "Warning: AuthProxy did not grant `{OPERATOR_SCOPE}`: this session sees only the organizations you are a member of."
+        ));
+    }
     if creds.refresh_token.is_none() {
         (deps.err)("Note: no refresh token was issued; you will need to log in again when the token expires.");
     }
@@ -425,6 +493,10 @@ fn cmd_status(env: &EnvConfig, json: bool, deps: &Deps) -> Result<i32, AppError>
         ];
         if let Some(c) = &creds {
             o.push(("scope".into(), Json::Str(c.scope.clone())));
+            o.push((
+                "operator".into(),
+                Json::Bool(has_scope(&c.scope, OPERATOR_SCOPE)),
+            ));
             o.push(("expiresAt".into(), num_from_i64(c.expires_at)));
             o.push(("refreshable".into(), Json::Bool(c.refresh_token.is_some())));
         }
@@ -438,6 +510,9 @@ fn cmd_status(env: &EnvConfig, json: bool, deps: &Deps) -> Result<i32, AppError>
         creds.api_base
     ));
     (deps.out)(&format!("Scope: {}", creds.scope));
+    if has_scope(&creds.scope, OPERATOR_SCOPE) {
+        (deps.out)("Operator access: yes (read-only, every customer organization).");
+    }
     let left_ms = creds.expires_at as i128 - (deps.now_ms)();
     let renew = if creds.refresh_token.is_some() {
         " It is renewed automatically."
@@ -472,6 +547,7 @@ const GLOBAL_FLAGS: &[&str] = &[
     "version",
     "scope",
     "read-only",
+    "operator",
     "write",
 ];
 
@@ -653,6 +729,14 @@ fn handle_api_error(status: u16, body: &Json, command: &Command, deps: &Deps) ->
     if status == 401 {
         (deps.err)("Your session is no longer valid. Run `authproxy login` to sign in again.");
         return 4;
+    }
+    if status == 403
+        && [body.get_str("code"), body.get_str("error")].contains(&Some("operator_read_only"))
+    {
+        // ADR-070: an operator writing to a customer organization. Another sign-in wouldn't help; say what the
+        // server says.
+        (deps.err)(&format!("Permission denied: {message}"));
+        return 3;
     }
     if status == 403 {
         let is_scope = body
@@ -1189,6 +1273,293 @@ mod tests {
                 parsed,
                 json::parse(r#"{"sites":[{"slug":"blog"}]}"#).unwrap()
             );
+        });
+    }
+
+    fn operator_login_routes(granted: &str) -> Vec<(&'static str, u16, String)> {
+        vec![
+            ("POST https://authproxy.app/_as/register", 201, r#"{"client_id":"ap_client_x"}"#.into()),
+            ("POST https://authproxy.app/_as/device_authorization", 200, r#"{"device_code":"ap_dc_1","user_code":"BCDF-GHJK","verification_uri":"https://authproxy.app/_as/device","interval":0,"expires_in":600}"#.into()),
+            ("POST https://authproxy.app/_as/token", 200, format!(r#"{{"access_token":"ap_at_live","refresh_token":"ap_rt_live","token_type":"Bearer","expires_in":3600,"scope":"{granted}"}}"#)),
+        ]
+    }
+
+    fn device_scope_sent(c: &Captured) -> String {
+        let da = c
+            .requests
+            .borrow()
+            .iter()
+            .find(|r| r.url.ends_with("/device_authorization"))
+            .unwrap()
+            .clone();
+        let body = da.body.unwrap();
+        let raw = body
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("scope="))
+            .unwrap()
+            .to_string();
+        raw.replace('+', " ").replace("%3A", ":")
+    }
+
+    #[test]
+    fn login_operator_adds_the_scope_and_shows_the_consent_text() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let granted = "dashboard:read dashboard:write offline_access dashboard:operator";
+            let c = cap();
+            assert_eq!(
+                run_with(&["login", "--operator"], operator_login_routes(granted), &c),
+                0
+            );
+            assert_eq!(device_scope_sent(&c), granted);
+            let out = c.out.borrow().join("\n");
+            assert!(out.contains(OPERATOR_CONSENT), "{out}");
+            // The notice comes before the code.
+            assert!(out.find(OPERATOR_CONSENT).unwrap() < out.find("BCDF-GHJK").unwrap());
+            assert!(c.err.borrow().iter().all(|l| !l.contains("Warning")));
+            let creds =
+                store::load_credentials(&config::EnvName::Prod, store::DEFAULT_PROFILE).unwrap();
+            assert_eq!(creds.scope, granted);
+
+            // status says so, in text and JSON.
+            let c = cap();
+            assert_eq!(run_with(&["status"], vec![], &c), 0);
+            assert!(c.out.borrow().join("\n").contains("Operator access: yes"));
+            let c = cap();
+            assert_eq!(run_with(&["status", "--json"], vec![], &c), 0);
+            let parsed = json::parse(&c.out.borrow().join("\n")).unwrap();
+            assert_eq!(parsed.get("operator"), Some(&Json::Bool(true)));
+        });
+    }
+
+    #[test]
+    fn login_operator_combines_with_read_only_and_scope_without_duplicates() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let c = cap();
+            let granted = "dashboard:read offline_access dashboard:operator";
+            assert_eq!(
+                run_with(
+                    &["login", "--read-only", "--operator"],
+                    operator_login_routes(granted),
+                    &c
+                ),
+                0
+            );
+            assert_eq!(device_scope_sent(&c), granted);
+
+            let c = cap();
+            let asked = "dashboard:read dashboard:operator";
+            assert_eq!(
+                run_with(
+                    &["login", "--scope", asked, "--operator"],
+                    operator_login_routes(asked),
+                    &c
+                ),
+                0
+            );
+            assert_eq!(device_scope_sent(&c), asked);
+        });
+    }
+
+    #[test]
+    fn plain_login_never_asks_for_the_operator_scope() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let c = cap();
+            assert_eq!(
+                run_with(&["login"], operator_login_routes(DEFAULT_SCOPE), &c),
+                0
+            );
+            assert_eq!(device_scope_sent(&c), DEFAULT_SCOPE);
+            assert!(!c.out.borrow().join("\n").contains("Operator access"));
+            let c = cap();
+            assert_eq!(run_with(&["status"], vec![], &c), 0);
+            assert!(!c.out.borrow().join("\n").contains("Operator access"));
+            let c = cap();
+            assert_eq!(run_with(&["status", "--json"], vec![], &c), 0);
+            let parsed = json::parse(&c.out.borrow().join("\n")).unwrap();
+            assert_eq!(parsed.get("operator"), Some(&Json::Bool(false)));
+        });
+    }
+
+    #[test]
+    fn login_operator_warns_when_the_scope_is_not_granted() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let c = cap();
+            assert_eq!(
+                run_with(
+                    &["login", "--operator"],
+                    operator_login_routes(DEFAULT_SCOPE),
+                    &c
+                ),
+                0
+            );
+            let err = c.err.borrow().join("\n");
+            assert!(err.contains("did not grant `dashboard:operator`"), "{err}");
+        });
+    }
+
+    #[test]
+    fn login_operator_refusals_say_why() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            // The device flow's refusal for a non-operator account: invalid_scope to the polling client.
+            let mut routes = operator_login_routes("");
+            routes[2] = (
+                "POST https://authproxy.app/_as/token",
+                400,
+                r#"{"error":"invalid_scope"}"#.into(),
+            );
+            let c = cap();
+            assert_eq!(run_with(&["login", "--operator"], routes, &c), 3);
+            let err = c.err.borrow().join("\n");
+            assert!(err.contains("only AuthProxy operator accounts"), "{err}");
+            assert!(err.contains("without --operator"), "{err}");
+            assert!(
+                store::load_credentials(&config::EnvName::Prod, store::DEFAULT_PROFILE).is_none()
+            );
+
+            // Refused at device authorization (a malformed request).
+            let mut routes = operator_login_routes("");
+            routes[1] = (
+                "POST https://authproxy.app/_as/device_authorization",
+                400,
+                r#"{"error":"invalid_scope"}"#.into(),
+            );
+            let c = cap();
+            assert_eq!(run_with(&["login", "--operator"], routes, &c), 3);
+            assert!(c
+                .err
+                .borrow()
+                .join("\n")
+                .contains("only AuthProxy operator accounts"));
+
+            // Denied on the approval page.
+            let mut routes = operator_login_routes("");
+            routes[2] = (
+                "POST https://authproxy.app/_as/token",
+                400,
+                r#"{"error":"access_denied"}"#.into(),
+            );
+            let c = cap();
+            assert_eq!(run_with(&["login", "--operator"], routes, &c), 3);
+            assert!(c
+                .err
+                .borrow()
+                .join("\n")
+                .contains("not an AuthProxy operator account"));
+
+            // Without --operator the messages are the usual ones.
+            let mut routes = operator_login_routes("");
+            routes[2] = (
+                "POST https://authproxy.app/_as/token",
+                400,
+                r#"{"error":"access_denied"}"#.into(),
+            );
+            let c = cap();
+            assert_eq!(run_with(&["login"], routes, &c), 3);
+            let err = c.err.borrow().join("\n");
+            assert!(
+                err.contains("Access was denied at the approval screen."),
+                "{err}"
+            );
+            assert!(!err.contains("operator"), "{err}");
+        });
+    }
+
+    #[test]
+    fn an_expired_operator_session_points_at_login_operator() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let mut creds = future_creds();
+            creds.refresh_token = None;
+            creds.expires_at = 0;
+            creds.scope = format!("{DEFAULT_SCOPE} {OPERATOR_SCOPE}");
+            store::save_credentials(&config::EnvName::Prod, store::DEFAULT_PROFILE, &creds)
+                .unwrap();
+
+            let c = cap();
+            assert_eq!(run_with(&["sites", "list", "--org", "acme"], vec![], &c), 4);
+            assert!(c
+                .err
+                .borrow()
+                .join("\n")
+                .contains("authproxy login --operator"));
+
+            // In a terminal, the offered sign-in stays member-only: the scope is asked for only with --operator.
+            let c = tty_cap(&[Some("\n")]);
+            let mut routes = operator_login_routes(DEFAULT_SCOPE);
+            routes.push(manifest_route());
+            routes.push(sites_route());
+            assert_eq!(run_with(&["sites", "list", "--org", "acme"], routes, &c), 0);
+            assert!(c
+                .err
+                .borrow()
+                .join("\n")
+                .contains("authproxy login --operator"));
+            assert_eq!(device_scope_sent(&c), DEFAULT_SCOPE);
+
+            // A member-only expired session gets no hint.
+            creds.scope = DEFAULT_SCOPE.into();
+            store::save_credentials(&config::EnvName::Prod, store::DEFAULT_PROFILE, &creds)
+                .unwrap();
+            let c = cap();
+            assert_eq!(run_with(&["sites", "list", "--org", "acme"], vec![], &c), 4);
+            assert!(!c.err.borrow().join("\n").contains("--operator"));
+        });
+    }
+
+    #[test]
+    fn operator_read_only_403_shows_the_server_message_not_a_scope_hint() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let mut creds = future_creds();
+            creds.scope = format!("{DEFAULT_SCOPE} {OPERATOR_SCOPE}");
+            store::save_credentials(&config::EnvName::Prod, store::DEFAULT_PROFILE, &creds)
+                .unwrap();
+            let c = cap();
+            let code = run_with(
+                &["sites", "create", "--org", "acme", "--name", "Blog", "--slug", "blog", "--backend-url", "https://blog.internal"],
+                vec![
+                    ("GET https://dash.authproxy.app/api/_manifest", 200, sample_manifest_str().to_string()),
+                    (
+                        "POST https://dash.authproxy.app/api/acme/sites",
+                        403,
+                        r#"{"error":"operator_read_only","code":"operator_read_only","message":"This organization is open to you read-only (AuthProxy operator view)."}"#.into(),
+                    ),
+                ],
+                &c,
+            );
+            assert_eq!(code, 3);
+            let err = c.err.borrow().join("\n");
+            assert!(err.contains("open to you read-only"), "{err}");
+            assert!(!err.contains("scope"), "{err}");
+        });
+    }
+
+    #[test]
+    fn operator_reads_a_customer_org_with_its_slug() {
+        // Nothing client-side stops a read of an org the caller isn't a member of: the server decides.
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let mut creds = future_creds();
+            creds.scope = format!("dashboard:read offline_access {OPERATOR_SCOPE}");
+            store::save_credentials(&config::EnvName::Prod, store::DEFAULT_PROFILE, &creds)
+                .unwrap();
+            let c = cap();
+            assert_eq!(
+                run_with(
+                    &["sites", "list", "--org", "acme", "--json"],
+                    vec![manifest_route(), sites_route()],
+                    &c
+                ),
+                0
+            );
+            assert!(c.requests.borrow().iter().any(|r| r
+                .url
+                .starts_with("https://dash.authproxy.app/api/acme/sites")));
         });
     }
 
