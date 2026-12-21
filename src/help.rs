@@ -45,16 +45,13 @@ pub const BUILTINS: &[Builtin] = &[
         name: "login",
         summary: "Sign in to AuthProxy in your browser",
         section: Section::GetStarted,
-        help: "Usage: authproxy login [--read-only] [--scope \"<scopes>\"] [--operator] [--profile <name>]\n\n\
+        help: "Usage: authproxy login [--read-only] [--scope \"<scopes>\"] [--profile <name>]\n\n\
                Signs in with the OAuth device grant: it prints a URL and a code, you approve in\n\
                your browser, and the session is saved for the next commands.\n\n\
                Flags\n  \
                --read-only          Ask only for read access (dashboard:read).\n  \
                --scope \"<scopes>\"   Ask for these scopes. The default is\n                       \
                \"dashboard:read dashboard:write offline_access\".\n  \
-               --operator           Also ask for dashboard:operator: read-only access to every\n                       \
-               customer organization. AuthProxy operator accounts only; the\n                       \
-               approval page names it. Without it, a sign-in sees only your orgs.\n  \
                --profile <name>     Save it as a named sign-in, next to the default one (for\n                       \
                several accounts or orgs). Other commands pick it with --profile.",
     },
