@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/getauthproxy/cli/compare/v0.6.0...v0.7.0) - 2026-12-21
+
+### Added
+
+- authproxy login --operator for the operator's read-only view ([#18](https://github.com/getauthproxy/cli/pull/18))
+- send platform, CI and agent hints in the User-Agent comment ([#16](https://github.com/getauthproxy/cli/pull/16))
+
+### Fixed
+
+- drop authproxy login --operator before its release ([#19](https://github.com/getauthproxy/cli/pull/19))
+
 ## [0.6.0](https://github.com/getauthproxy/cli/compare/v0.5.0...v0.6.0) - 2026-12-19
 
 ### Added
