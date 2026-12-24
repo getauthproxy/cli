@@ -25,6 +25,48 @@ jobs:
     permissions:
       contents: read
 
+  # A CA that only the operating system's trust store knows, on the real store of each OS: refused before it is
+  # installed, accepted after, refused with AUTHPROXY_BUILTIN_CA_ONLY. The other TLS trust tests run in `rust`.
+  trust-store:
+    name: system trust store (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    # Best effort on macOS, like the other macOS jobs.
+    continue-on-error: ${{ startsWith(matrix.os, 'macos') }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Make a throwaway CA
+        run: |
+          mkdir "$RUNNER_TEMP/ca"
+          scripts/test-ca.sh "$RUNNER_TEMP/ca"
+          echo "TEST_CA_DIR=$RUNNER_TEMP/ca" >> "$GITHUB_ENV"
+      - name: Refused before the CA is installed
+        run: cargo test --locked --test tls_trust -- --ignored --exact system_store_without_the_ca_refuses
+      - name: Install the CA
+        run: |
+          case "$RUNNER_OS" in
+            Linux)
+              sudo cp "$TEST_CA_DIR/ca.pem" /usr/local/share/ca-certificates/authproxy-cli-test.crt
+              sudo update-ca-certificates ;;
+            macOS)
+              sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$TEST_CA_DIR/ca.pem" ;;
+            Windows)
+              certutil -addstore -f Root "$TEST_CA_DIR/ca.pem" ;;
+          esac
+      - name: Accepted after
+        run: cargo test --locked --test tls_trust -- --ignored --exact system_store_is_accepted
+
   # The release build as a dry run (nothing is published), in two calls so that macOS never
   # blocks a pull request: GitHub Free shares a handful of macOS runners across the organization.
   # Linux + Windows and their SHA256SUMS: required.

@@ -80,7 +80,7 @@ fn run_update(args: &[String], current_exe: Option<std::path::PathBuf>) -> i32 {
             Ok(_) => Some(line),
         }
     };
-    let get = |req: &HttpRequest| tls::transport(req);
+    let get = |req: &HttpRequest| tls::update_transport(req);
     let fetch = |req: &HttpRequest, max: usize| tls::fetch_bytes(req, max);
     let env = |k: &str| std::env::var(k).ok();
     let find_program = |name: &str| {

@@ -1,5 +1,5 @@
 # authproxy CLI: build and test helpers.
-# TLS is pure Rust (rustls + ring) with CA roots embedded; no curl, no OpenSSL.
+# TLS is pure Rust (rustls + ring) with CA roots embedded; no curl, no OpenSSL in the binary.
 
 TARGET ?= x86_64-unknown-linux-musl
 
@@ -16,7 +16,7 @@ build-static:
 	cargo build --release --locked --target $(TARGET)
 	@echo "built: target/$(TARGET)/release/authproxy"
 
-## Unit tests (no network).
+## Unit and end-to-end tests (no network; the TLS trust tests need the openssl command on Linux).
 test:
 	cargo test --locked
 

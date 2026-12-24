@@ -1,8 +1,8 @@
 //! The production network transport: a hand-written HTTP/1.1 client over a
-//! pure-Rust TLS stream (rustls + ring) with Mozilla CA roots compiled into the
-//! binary (webpki-roots). No `curl`, no system OpenSSL, no system trust store —
-//! so a static musl build depends on no system packages. Plain `http` is also
-//! supported for the loopback dev override.
+//! pure-Rust TLS stream (rustls + ring). Mozilla's CA roots are compiled into the
+//! binary; the system's trust store is read only when they are not enough (see
+//! `trust.rs`). No `curl`, no system OpenSSL — so a static musl build depends on no
+//! system packages. Plain `http` is also supported for the loopback dev override.
 //!
 //! Security posture mirrors the TS `fetch` config:
 //!   - the bearer travels only in the `Authorization` header (set by the caller),
@@ -10,10 +10,11 @@
 //!   - a per-request connect/read timeout bounds a hung connection.
 
 use crate::httpcore::{HttpRequest, HttpResponse};
+use crate::trust;
 use crate::urlenc;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -23,9 +24,28 @@ fn ioerr(msg: impl Into<String>) -> io::Error {
     io::Error::other(msg.into())
 }
 
+/// Which certificate authorities a request accepts (see `trust.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Roots {
+    /// The built-in roots, then the system's trust store or `SSL_CERT_FILE` / `SSL_CERT_DIR`.
+    BuiltinThenSystem,
+    /// The built-in roots, whatever the environment says.
+    BuiltinOnly,
+}
+
 /// The real transport passed into `Http`.
 pub fn transport(req: &HttpRequest) -> io::Result<HttpResponse> {
-    let bytes = roundtrip(req, usize::MAX)?;
+    text_request(req, Roots::BuiltinThenSystem)
+}
+
+/// [`transport`] for `authproxy update`. A program and its checksums come over the same connection, so a proxy trusted
+/// through the system's store could replace both: updates accept the built-in roots only, like [`fetch_bytes`].
+pub fn update_transport(req: &HttpRequest) -> io::Result<HttpResponse> {
+    text_request(req, Roots::BuiltinOnly)
+}
+
+fn text_request(req: &HttpRequest, roots: Roots) -> io::Result<HttpResponse> {
+    let bytes = roundtrip(req, usize::MAX, roots)?;
     let raw = parse_raw(&bytes)?;
     Ok(HttpResponse {
         status: raw.status,
@@ -43,10 +63,11 @@ pub struct BytesResponse {
 }
 
 /// One request, the body kept as bytes, at most `max_body` bytes of it (a longer answer is an error, never a
-/// silently cut file). Redirects are not followed: the caller reads `Location` and decides.
+/// silently cut file). Redirects are not followed: the caller reads `Location` and decides. Built-in roots only (see
+/// [`update_transport`]).
 pub fn fetch_bytes(req: &HttpRequest, max_body: usize) -> io::Result<BytesResponse> {
     // Headers fit in far less than 64 KiB; the cap bounds what a hostile or broken server can make us buffer.
-    let bytes = roundtrip(req, max_body.saturating_add(64 * 1024))?;
+    let bytes = roundtrip(req, max_body.saturating_add(64 * 1024), Roots::BuiltinOnly)?;
     let raw = parse_raw(&bytes)?;
     if raw.truncated {
         return Err(ioerr("truncated response body"));
@@ -62,7 +83,7 @@ pub fn fetch_bytes(req: &HttpRequest, max_body: usize) -> io::Result<BytesRespon
 }
 
 /// Send `req` and read the raw answer, at most `max` bytes (more is an error).
-fn roundtrip(req: &HttpRequest, max: usize) -> io::Result<Vec<u8>> {
+fn roundtrip(req: &HttpRequest, max: usize, roots: Roots) -> io::Result<Vec<u8>> {
     let (host, port) =
         urlenc::host_port_of(&req.url).ok_or_else(|| ioerr("invalid request URL"))?;
     let is_https = req.url.to_ascii_lowercase().starts_with("https://");
@@ -93,7 +114,7 @@ fn roundtrip(req: &HttpRequest, max: usize) -> io::Result<Vec<u8>> {
     }
 
     if is_https {
-        https_roundtrip(&host, port, &raw, max)
+        https_roundtrip(&host, port, &raw, max, roots)
     } else {
         http_roundtrip(&host, port, &raw, max)
     }
@@ -155,18 +176,63 @@ fn ensure_crypto_provider() {
     });
 }
 
-fn https_roundtrip(host: &str, port: u16, raw: &[u8], max: usize) -> io::Result<Vec<u8>> {
+/// One request over TLS. The built-in roots are tried first; when they refuse the certificate, the other roots are
+/// loaded (once per process) and the connection is made again with both. A refusal ends the TLS handshake, and rustls
+/// sends no request bytes before the handshake is done, so nothing (no token) reached the refused server.
+fn https_roundtrip(
+    host: &str,
+    port: u16,
+    raw: &[u8],
+    max: usize,
+    roots: Roots,
+) -> io::Result<Vec<u8>> {
+    static EXTRA: OnceLock<trust::Extra> = OnceLock::new();
     ensure_crypto_provider();
+    let explain = |e: io::Error, extra: Option<&trust::Extra>| match trust::certificate_error(&e) {
+        Some(c) => trust::explain(host, c, extra),
+        None => e,
+    };
 
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    if roots == Roots::BuiltinOnly {
+        return https_attempt(&trust::builtin_config(), host, port, raw, max).map_err(|e| {
+            match trust::certificate_error(&e) {
+                Some(c) => trust::explain_update(host, c),
+                None => e,
+            }
+        });
+    }
+    // This network needed the other roots before: start with them.
+    if let Some(extra) = EXTRA.get() {
+        if let Some(config) = &extra.config {
+            return https_attempt(config, host, port, raw, max)
+                .map_err(|e| explain(e, Some(extra)));
+        }
+    }
+    let refused = match https_attempt(&trust::builtin_config(), host, port, raw, max) {
+        Err(e) if trust::certificate_error(&e).is_some_and(trust::more_roots_may_help) => e,
+        other => return other.map_err(|e| explain(e, None)),
+    };
+    if trust::builtin_only() {
+        return Err(explain(refused, None));
+    }
+    let extra = EXTRA.get_or_init(trust::load_extra);
+    match &extra.config {
+        Some(config) => https_attempt(config, host, port, raw, max),
+        None => Err(refused),
+    }
+    .map_err(|e| explain(e, Some(extra)))
+}
 
+fn https_attempt(
+    config: &Arc<rustls::ClientConfig>,
+    host: &str,
+    port: u16,
+    raw: &[u8],
+    max: usize,
+) -> io::Result<Vec<u8>> {
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| ioerr(format!("invalid TLS server name: {host}")))?;
-    let mut conn = rustls::ClientConnection::new(Arc::new(config), server_name)
+    let mut conn = rustls::ClientConnection::new(Arc::clone(config), server_name)
         .map_err(|e| ioerr(format!("TLS setup failed: {e}")))?;
 
     let mut sock = connect(host, port)?;

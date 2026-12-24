@@ -259,6 +259,10 @@ pub fn refresh_access_token(
             ]),
         )
         .map_err(|e| {
+            // Retrying doesn't fix a refused certificate.
+            if crate::trust::is_untrusted(&e) {
+                return AppError::from(e);
+            }
             AppError::Transient(format!(
                 "Couldn't reach AuthProxy to refresh your sign-in ({e}). Retry in a moment."
             ))
@@ -329,6 +333,27 @@ mod tests {
             interval: 5,
             expires_in: 600,
         }
+    }
+
+    #[test]
+    fn a_refused_certificate_is_not_a_temporary_refresh_failure() {
+        let refresh = |refused: bool| {
+            let transport = move |_: &HttpRequest| {
+                Err(if refused {
+                    let unknown = rustls::CertificateError::UnknownIssuer;
+                    crate::trust::explain("authproxy.app", &unknown, None)
+                } else {
+                    std::io::Error::other("connection refused")
+                })
+            };
+            let http = Http {
+                transport: &transport,
+                verbose: false,
+            };
+            refresh_access_token(&http, &env(), "client", "ap_rt_secret").unwrap_err()
+        };
+        assert!(matches!(refresh(true), AppError::Generic(_)));
+        assert!(matches!(refresh(false), AppError::Transient(_)));
     }
 
     #[test]

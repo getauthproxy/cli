@@ -17,16 +17,20 @@ publish = false
 # Everything is hand-written on the standard library
 # EXCEPT TLS (and Ctrl-C handling for `authproxy share`, below): std has no TLS, so networking uses a pure-Rust TLS stack (rustls +
 # ring) with CA roots embedded in the binary (webpki-roots). No `curl`, no system
-# OpenSSL, no system trust store — so a fully static musl build depends on no
-# system packages at all. The HTTP/1.1 client itself is hand-written over the TLS
+# OpenSSL — so a fully static musl build depends on no system packages at all. The
+# system's trust store is read when there is one and the embedded roots are not enough. The HTTP/1.1 client itself is hand-written over the TLS
 # stream (see src/tls.rs); JSON, arg parsing, OAuth, output and the on-disk token
 # store are all std-only.
 [dependencies]
 # Pure-Rust TLS with the `ring` crypto backend (musl-static-friendly; no C/CMake
 # toolchain beyond a C compiler for ring). aws-lc-rs default is disabled on purpose.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-# Mozilla's CA root set, compiled into the binary — no system trust store needed.
+# Mozilla's CA root set, compiled into the binary: always trusted, always tried first.
 webpki-roots = "0.26"
+# The system's trust store (macOS keychain, Windows store, the Linux distribution's CA bundle) and the PEM files of
+# SSL_CERT_FILE / SSL_CERT_DIR, for networks that re-sign TLS (src/trust.rs). std can read neither the keychain nor the
+# Windows store, and our code forbids `unsafe`.
+rustls-native-certs = "0.8"
 # Signals while `authproxy share` supervises the connector (only with `--rm` or the browser offer): this process must
 # outlive it to run `--rm`, and forwards Ctrl-C / SIGTERM / SIGHUP to it. std has no signal handling and our code
 # forbids `unsafe`; the connector uses the same crate and feature.

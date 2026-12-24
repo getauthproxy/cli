@@ -2,8 +2,8 @@
 //!
 //! Everything is hand-written on the standard library except TLS, which uses a
 //! pure-Rust stack (rustls + ring) with CA roots embedded in the binary — so a
-//! static musl build needs no system packages (no `curl`, no OpenSSL). See the
-//! module docs and `README.md`.
+//! static musl build needs no system packages (no `curl`, no OpenSSL) — and
+//! signal handling (ctrlc). See the module docs and `README.md`.
 
 pub mod args;
 pub mod cli;
@@ -22,6 +22,7 @@ pub mod share;
 pub mod store;
 pub mod term;
 pub mod tls;
+pub mod trust;
 pub mod tunnel;
 pub mod update;
 pub mod urlenc;

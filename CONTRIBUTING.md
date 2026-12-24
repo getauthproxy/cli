@@ -8,15 +8,16 @@ file covers this repository.
 ## Ground rules
 
 - **No new dependencies without a strong reason.** The CLI is hand-written on the Rust standard
-  library; the only crates are the TLS stack (`rustls` with `ring`, `webpki-roots`; `ring` is also used directly for
-  SHA-256 in `authproxy update`) and `ctrlc`. Discuss a new
+  library; the only crates are the TLS stack (`rustls` with `ring`, `webpki-roots`, and `rustls-native-certs` for the
+  system's trust store; `ring` is also used directly for SHA-256 in `authproxy update`) and `ctrlc`. Discuss a new
   crate in an issue first. `deny.toml` bans OpenSSL, native-tls and aws-lc outright.
 - **No `unsafe`.** The crate sets `unsafe_code = "forbid"`.
 - **No per-route code.** Commands are generated from the server's OpenAPI manifest. If a feature
   needs knowledge of one specific API route, it belongs in the API, not in the CLI.
 - **Security invariants stay intact:** the bearer only goes to the configured origin, in a header;
   no redirects are followed on API calls (`authproxy update` follows them only between GitHub's release hosts,
-  with no token); tokens are never printed; TLS validation cannot be turned off.
+  with no token); tokens are never printed; TLS validation cannot be turned off; `authproxy update` trusts the
+  built-in CA roots only.
 
 ## Development
 
@@ -25,7 +26,7 @@ You need Rust 1.89 or newer (the MSRV, checked in CI) and, for `make deny`,
 
 ```bash
 make check       # fmt --check, clippy -D warnings, tests
-make test        # unit tests, no network
+make test        # unit and end-to-end tests, no network (on Linux they need the openssl command)
 make deny        # licenses, advisories, bans, sources
 make msrv        # tests on the MSRV toolchain (rustup installs it)
 make build       # release build for this machine
@@ -50,7 +51,7 @@ install `musl-tools`; from macOS use a musl cross toolchain or [`cross`](https:/
 On every pull request (`.github/workflows/`):
 
 - `ci.yml`: fmt, clippy `-D warnings`, tests on Linux/macOS/Windows, the MSRV, cargo-deny, a
-  static musl build, a TruffleHog secret scan of the whole history, the release build for all five
+  static musl build, the system trust store on each OS (a throwaway CA is installed on the runner), a TruffleHog secret scan of the whole history, the release build for all five
   targets as a dry run, and the installers run against that dry-run release. The macOS jobs are
   best effort and not required (GitHub Free shares a few macOS runners across the organization),
   so a queued macOS runner never blocks a merge; the release build itself still requires them;
