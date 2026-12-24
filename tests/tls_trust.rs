@@ -4,126 +4,12 @@
 //! The CA is made with the `openssl` command, so these run on Linux. `system_store_is_accepted` changes the machine's
 //! trust store and is ignored by default: CI installs the CA on Linux, macOS and Windows, then runs it.
 
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use std::io::{Read, Write};
-use std::net::TcpListener;
+mod common;
+
+#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
+use common::{control_plane, test_ca, Outcome, Server, REFUSAL};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-
-const BIN: &str = env!("CARGO_BIN_EXE_authproxy");
-const REFUSAL: &str = "AUTHPROXY_BUILTIN_CA_ONLY";
-
-/// The answer to a request line (`POST /_as/token HTTP/1.1`), given how many times it was seen before.
-type Reply = fn(&str, usize) -> (u16, &'static str);
-
-/// A TLS server that keeps the request lines it could decrypt, and counts the connections refused by the client.
-struct Server {
-    port: u16,
-    received: Arc<Mutex<Vec<String>>>,
-    refused: Arc<AtomicUsize>,
-}
-
-impl Server {
-    /// Every request gets an OAuth error: `login` stops after one, with exit code 3.
-    fn start(cert: &Path, key: &Path) -> Server {
-        Server::start_with(cert, key, |_, _| {
-            (400, r#"{"error":"test_server_reached"}"#)
-        })
-    }
-
-    fn start_with(cert: &Path, key: &Path, reply: Reply) -> Server {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from_pem_file(cert).unwrap()],
-                PrivateKeyDer::from_pem_file(key).unwrap(),
-            )
-            .unwrap();
-        let config = Arc::new(config);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&received);
-        let refused = Arc::new(AtomicUsize::new(0));
-        let refusals = Arc::clone(&refused);
-        std::thread::spawn(move || {
-            for sock in listener.incoming() {
-                let mut conn = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
-                let mut sock = sock.unwrap();
-                let mut tls = rustls::Stream::new(&mut conn, &mut sock);
-                let mut buf = [0u8; 4096];
-                let Ok(n) = tls.read(&mut buf) else {
-                    // The client refused the certificate: nothing was received.
-                    refusals.fetch_add(1, Ordering::SeqCst);
-                    continue;
-                };
-                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let line = request.lines().next().unwrap_or_default().to_string();
-                let mut log = log.lock().unwrap();
-                let seen = log.iter().filter(|l| **l == line).count();
-                let (status, body) = reply(&line, seen);
-                log.push(line);
-                drop(log);
-                let _ = write!(
-                    tls,
-                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                conn.send_close_notify();
-                let _ = conn.complete_io(&mut sock);
-            }
-        });
-        Server {
-            port,
-            received,
-            refused,
-        }
-    }
-
-    /// Run `authproxy login` against this server with only these trust variables set.
-    fn login(&self, dir: &Path, env: &[(&str, &Path)]) -> Outcome {
-        self.run(&["login", "--no-input"], dir, env)
-    }
-
-    fn run(&self, args: &[&str], dir: &Path, env: &[(&str, &Path)]) -> Outcome {
-        let base = format!("https://127.0.0.1:{}", self.port);
-        let mut cmd = Command::new(BIN);
-        cmd.args(args)
-            .env("AUTHPROXY_CONFIG_DIR", dir.join("config"))
-            .env("AUTHPROXY_AS_BASE", &base)
-            .env("AUTHPROXY_API_BASE", &base)
-            .env("AUTHPROXY_RESOURCE", &base);
-        for var in ["SSL_CERT_FILE", "SSL_CERT_DIR", REFUSAL] {
-            cmd.env_remove(var);
-        }
-        cmd.envs(env.iter().copied());
-        let out = cmd.output().unwrap();
-        let requests = std::mem::take(&mut *self.received.lock().unwrap());
-        Outcome {
-            refused: self.refused.swap(0, Ordering::SeqCst),
-            code: out.status.code(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            requests,
-        }
-    }
-}
-
-#[derive(Debug)]
-struct Outcome {
-    code: Option<i32>,
-    stderr: String,
-    /// The request lines the server received.
-    requests: Vec<String>,
-    /// Connections the client gave up because of the certificate. Counted for sure only when a later one went
-    /// through (the client may exit before the server has seen the last refusal).
-    refused: usize,
-}
 
 impl Outcome {
     #[track_caller]
@@ -152,21 +38,6 @@ impl Outcome {
             assert!(self.stderr.contains(word), "no {word:?} in {self:?}");
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn test_ca(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("apcli-trust-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/test-ca.sh");
-    let out = Command::new(script).arg(&dir).output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    dir
 }
 
 #[cfg(target_os = "linux")]
@@ -275,25 +146,6 @@ fn a_trusted_ca_does_not_excuse_a_certificate_for_another_host() {
         .login(&dir, &[("SSL_CERT_FILE", &dir.join("ca.pem"))])
         .assert_refused(&["another site"]);
     let _ = std::fs::remove_dir_all(dir);
-}
-
-#[cfg(target_os = "linux")]
-fn control_plane(line: &str, seen: usize) -> (u16, &'static str) {
-    match line.split_whitespace().nth(1).unwrap_or_default() {
-        "/_as/register" => (201, r#"{"client_id":"test-client"}"#),
-        "/_as/device_authorization" => (
-            200,
-            r#"{"device_code":"d","user_code":"AAAA-BBBB","verification_uri":"https://127.0.0.1/","interval":1,"expires_in":60}"#,
-        ),
-        "/_as/token" if seen == 0 => (400, r#"{"error":"authorization_pending"}"#),
-        "/_as/token" => (
-            200,
-            r#"{"access_token":"test-access","refresh_token":"test-refresh","expires_in":3600}"#,
-        ),
-        "/api/_manifest" => (200, authproxy::fixtures::sample_manifest_str()),
-        "/api/acme/sites" => (200, "[]"),
-        _ => (404, "{}"),
-    }
 }
 
 /// Only the first connection of a run is tried with the built-in roots alone: every later request (sign-in polling,

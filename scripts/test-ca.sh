@@ -1,5 +1,5 @@
 #!/bin/sh
-# Make a throwaway CA and a certificate for 127.0.0.1 signed by it, for the TLS trust tests.
+# Make a throwaway CA and a certificate for 127.0.0.1 and authproxy.test signed by it, for the TLS tests.
 # Usage: scripts/test-ca.sh <directory>   (writes ca.pem, ca.key, leaf.key, leaf.pem, expired.pem, other-host.pem)
 set -eu
 export MSYS_NO_PATHCONV=1 # Git Bash on Windows would rewrite "/CN=…" into a path
@@ -22,11 +22,11 @@ leaf_ext() {
 basicConstraints = critical, CA:FALSE
 keyUsage = critical, digitalSignature
 extendedKeyUsage = serverAuth
-subjectAltName = IP:$1
+subjectAltName = $1
 CNF
 }
-leaf_ext 127.0.0.1 > leaf.cnf
-leaf_ext 127.0.0.2 > other-host.cnf
+leaf_ext IP:127.0.0.1,DNS:authproxy.test > leaf.cnf
+leaf_ext IP:127.0.0.2 > other-host.cnf
 # For the expired one: only `openssl ca` takes past dates in every OpenSSL version.
 cat > expired.cnf <<'CNF'
 [ca]
