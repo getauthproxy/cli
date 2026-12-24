@@ -110,11 +110,11 @@ pub fn install_help() -> String {
         format!("`authproxy tunnel` runs the AuthProxy connector ({CONNECTOR_BIN}), which was not found on your PATH."),
         String::new(),
         "Tunnels are run by the connector, a separate program. Install it with one of:".to_string(),
+        "  brew install getauthproxy/tap/authproxy-connector".to_string(),
         "  curl -fsSL https://github.com/getauthproxy/connector/releases/latest/download/install.sh | sh".to_string(),
         format!("  {DOCKER_EXAMPLE}"),
         String::new(),
-        "The connector's repository (github.com/getauthproxy/connector) is coming soon. Until it is".to_string(),
-        "public, see https://authproxy.app/docs/local-backends".to_string(),
+        "Windows and other ways to install it: https://authproxy.app/docs/connector".to_string(),
         String::new(),
         format!("Then run `authproxy tunnel …` again, or `{CONNECTOR_BIN} …` directly."),
     ]
@@ -253,6 +253,6 @@ mod tests {
         assert!(h.contains("-e AUTHPROXY_CONNECTOR_KEY=<connector key> "));
         assert!(!h.contains("TUNNEL_KEY"));
         assert!(h.contains("install.sh"));
-        assert!(h.contains("coming soon"));
+        assert!(h.contains("brew install getauthproxy/tap/authproxy-connector"));
     }
 }
