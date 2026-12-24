@@ -275,6 +275,27 @@ write command with a read-only token) · `4` sign in first (not signed in, or th
 refreshing the sign-in (retry) · `127` `authproxy tunnel` or `authproxy share` could not
 find the connector (otherwise both exit with the connector's own code) · `10` `authproxy update --check` found an update.
 
+### Networks with an HTTP proxy
+
+When the way out is an HTTP proxy, name it in `HTTPS_PROXY`:
+
+```bash
+HTTPS_PROXY=http://proxy.example.com:3128 authproxy login
+```
+
+- The first of `https_proxy`, `HTTPS_PROXY`, `all_proxy` and `ALL_PROXY` that is set is used, for sign-in, API calls
+  and `authproxy update`.
+- The value is `http://host:port` (`http://` can be left out, and the port is 80 by default). A user name and password go before
+  the host, as `user:password@`, with special characters percent-encoded (`@` is `%40`). Only `http://` proxies and
+  Basic sign-in are supported: not `https://` or SOCKS proxies, nor NTLM or Kerberos.
+- A value that can't be used is ignored: `authproxy` warns, without showing it, and connects directly.
+- `NO_PROXY` (or `no_proxy`, read first) lists the hosts to reach directly, separated by commas or spaces. A name covers its subdomains, `name:port`
+  that port only, and `*` everything. Address ranges (`10.0.0.0/8`) are not supported.
+- `localhost` and loopback addresses never go through the proxy.
+
+The proxy learns which host `authproxy` connects to, and its version (`User-Agent: authproxy-cli/<version>`). TLS runs end to
+end through it, so it can't read the traffic, unless it also inspects HTTPS:
+
 ### Networks that inspect HTTPS (company proxies)
 
 Some company networks, and some antivirus programs, decrypt HTTPS and sign it again with their own certificate
