@@ -1,8 +1,8 @@
 //! The production network transport: a hand-written HTTP/1.1 client over a
-//! pure-Rust TLS stream (rustls + ring) with Mozilla CA roots compiled into the
-//! binary (webpki-roots). No `curl`, no system OpenSSL, no system trust store —
-//! so a static musl build depends on no system packages. Plain `http` is also
-//! supported for the loopback dev override.
+//! pure-Rust TLS stream (rustls + ring). Mozilla's CA roots are compiled into the
+//! binary; the system's trust store is read only when they are not enough (see
+//! `trust.rs`). No `curl`, no system OpenSSL — so a static musl build depends on no
+//! system packages. Plain `http` is also supported for the loopback dev override.
 //!
 //! Security posture mirrors the TS `fetch` config:
 //!   - the bearer travels only in the `Authorization` header (set by the caller),
@@ -10,10 +10,11 @@
 //!   - a per-request connect/read timeout bounds a hung connection.
 
 use crate::httpcore::{HttpRequest, HttpResponse};
+use crate::trust;
 use crate::urlenc;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Once, OnceLock};
 use std::time::Duration;
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -136,18 +137,49 @@ fn ensure_crypto_provider() {
     });
 }
 
+/// One request over TLS. The built-in roots are tried first; when they refuse the certificate, the other roots are
+/// loaded (once per process) and the connection is made again with both. A refusal ends the TLS handshake, and rustls
+/// sends no request bytes before the handshake is done, so nothing (no token) reached the refused server.
 fn https_roundtrip(host: &str, port: u16, raw: &[u8], max: usize) -> io::Result<Vec<u8>> {
+    static EXTRA: OnceLock<trust::Extra> = OnceLock::new();
     ensure_crypto_provider();
+    let explain = |e: io::Error, extra: Option<&trust::Extra>| match trust::certificate_error(&e) {
+        Some(c) => trust::explain(host, c, extra),
+        None => e,
+    };
 
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    // This network needed the other roots before: start with them.
+    if let Some(extra) = EXTRA.get() {
+        if let Some(config) = &extra.config {
+            return https_attempt(config, host, port, raw, max)
+                .map_err(|e| explain(e, Some(extra)));
+        }
+    }
+    let refused = match https_attempt(&trust::builtin_config(), host, port, raw, max) {
+        Err(e) if trust::certificate_error(&e).is_some_and(trust::more_roots_may_help) => e,
+        other => return other.map_err(|e| explain(e, None)),
+    };
+    if trust::builtin_only() {
+        return Err(explain(refused, None));
+    }
+    let extra = EXTRA.get_or_init(trust::load_extra);
+    match &extra.config {
+        Some(config) => https_attempt(config, host, port, raw, max),
+        None => Err(refused),
+    }
+    .map_err(|e| explain(e, Some(extra)))
+}
 
+fn https_attempt(
+    config: &Arc<rustls::ClientConfig>,
+    host: &str,
+    port: u16,
+    raw: &[u8],
+    max: usize,
+) -> io::Result<Vec<u8>> {
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| ioerr(format!("invalid TLS server name: {host}")))?;
-    let mut conn = rustls::ClientConnection::new(Arc::new(config), server_name)
+    let mut conn = rustls::ClientConnection::new(Arc::clone(config), server_name)
         .map_err(|e| ioerr(format!("TLS setup failed: {e}")))?;
 
     let mut sock = connect(host, port)?;
