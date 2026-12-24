@@ -335,11 +335,12 @@ fn the_wider_roots_serve_the_rest_of_the_run() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// `authproxy update` talks only to GitHub, so its two transports are called directly, in a process of their own (the
-/// roots are chosen once per process).
+/// `authproxy update` stays on the built-in roots, even when `SSL_CERT_FILE` names the CA and an earlier request of the
+/// process already used it. It talks only to GitHub, so its two transports are called directly, in a process of their
+/// own.
 #[cfg(target_os = "linux")]
 #[test]
-fn the_transports_of_update_use_the_wider_roots_too() {
+fn update_accepts_the_built_in_roots_only() {
     let dir = test_ca("update");
     let server = Server::start(&dir.join("leaf.pem"), &dir.join("leaf.key"));
     let out = Command::new(std::env::current_exe().unwrap())
@@ -355,15 +356,8 @@ fn the_transports_of_update_use_the_wider_roots_too() {
         "{}",
         String::from_utf8_lossy(&out.stdout)
     );
-    assert_eq!(
-        *server.received.lock().unwrap(),
-        [
-            "GET /latest HTTP/1.1",
-            "GET /binary HTTP/1.1",
-            "GET /binary HTTP/1.1"
-        ]
-    );
-    assert_eq!(server.refused.load(Ordering::SeqCst), 1);
+    // Only the ordinary request came through.
+    assert_eq!(*server.received.lock().unwrap(), ["GET /api HTTP/1.1"]);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -378,11 +372,16 @@ fn child_of_the_update_test() {
         headers: Vec::new(),
         body: None,
     };
-    let latest = authproxy::tls::transport(&get("/latest")).unwrap();
-    assert_eq!(latest.status, 400);
-    for _ in 0..2 {
-        let binary = authproxy::tls::fetch_bytes(&get("/binary"), 1024).unwrap();
-        assert_eq!(binary.status, 400);
+    assert_eq!(authproxy::tls::transport(&get("/api")).unwrap().status, 400);
+    let errors = [
+        authproxy::tls::update_transport(&get("/latest")).unwrap_err(),
+        authproxy::tls::fetch_bytes(&get("/binary"), 1024).unwrap_err(),
+    ];
+    for e in errors.map(|e| e.to_string()) {
+        assert_eq!(e.lines().count(), 1, "{e}");
+        for word in ["company proxy", "Homebrew", "installer"] {
+            assert!(e.contains(word), "no {word:?} in {e}");
+        }
     }
 }
 

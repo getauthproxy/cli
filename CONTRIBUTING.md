@@ -16,7 +16,8 @@ file covers this repository.
   needs knowledge of one specific API route, it belongs in the API, not in the CLI.
 - **Security invariants stay intact:** the bearer only goes to the configured origin, in a header;
   no redirects are followed on API calls (`authproxy update` follows them only between GitHub's release hosts,
-  with no token); tokens are never printed; TLS validation cannot be turned off.
+  with no token); tokens are never printed; TLS validation cannot be turned off; `authproxy update` trusts the
+  built-in CA roots only.
 
 ## Development
 

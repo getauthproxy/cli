@@ -295,6 +295,9 @@ SSL_CERT_FILE=/path/to/company-ca.pem authproxy login
 > system's store. To refuse, set `AUTHPROXY_BUILTIN_CA_ONLY=1`: only the built-in roots are trusted, the system's
 > store, `SSL_CERT_FILE` and `SSL_CERT_DIR` are ignored, and `authproxy` stops with an error on such a network.
 
+`authproxy update` always trusts the built-in roots only: a program and its checksums come over the same connection,
+so such a proxy could replace both. On these networks, update with Homebrew or the installer.
+
 There is no option to turn certificate verification off. This section is about `authproxy` itself; the connector is
 a separate program with its own documentation.
 
@@ -329,9 +332,8 @@ falls back to it when you are signed out or offline. `update-notice.json` rememb
   release-asset hosts, following at most five redirects and only between those hosts. It replaces a binary only
   after the SHA-256 from the release's `SHA256SUMS` matches and the new binary prints the expected version. It
   never overwrites a Homebrew or cargo install (it runs their own command instead), never asks for `sudo`, and
-  refuses a directory it can't write. The binary and `SHA256SUMS` come over the same kind of connection, so an
-  inspection proxy you trust could change both: check the
-  [attestation](#release-archives) from another network if that matters to you.
+  refuses a directory it can't write. It trusts the built-in CA roots only, never the system's store or
+  `SSL_CERT_FILE`: a proxy that inspects HTTPS could otherwise replace both the binary and `SHA256SUMS`.
 
 Report vulnerabilities privately, as described in the
 [security policy](https://github.com/getauthproxy/cli/security/policy).

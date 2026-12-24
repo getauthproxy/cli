@@ -5,7 +5,8 @@
 //!    the files named by `SSL_CERT_FILE` / `SSL_CERT_DIR` when one is set, else the operating system's trust store.
 //!    This is what makes the CLI work behind a company proxy that re-signs TLS. On any other network nothing is read,
 //!    so there is no start-up cost and no keychain access.
-//! 3. `AUTHPROXY_BUILTIN_CA_ONLY=1` stops at step 1.
+//! 3. `AUTHPROXY_BUILTIN_CA_ONLY=1` stops at step 1. So does `authproxy update`, always: a program and its checksums come
+//!    over the same connection, so a proxy that is trusted could replace both.
 //!
 //! Every connection is verified by rustls's own verifier; nothing here (and no option) turns verification off.
 
@@ -244,6 +245,19 @@ pub fn explain(host: &str, e: &CertificateError, extra: Option<&Extra>) -> io::E
         )
     };
     io::Error::new(io::ErrorKind::InvalidData, Untrusted(text))
+}
+
+/// The error of `authproxy update`, which never looks past the built-in roots: one line, why and what to do instead.
+pub fn explain_update(host: &str, e: &CertificateError) -> io::Error {
+    if !more_roots_may_help(e) {
+        return explain(host, e, None);
+    }
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        Untrusted("a company proxy or an antivirus probably inspects HTTPS on this network, and updates accept only the \
+             certificate authorities built into authproxy, because such a proxy could replace the program. Update with \
+             Homebrew or the installer instead: https://github.com/getauthproxy/cli#install".into()),
+    )
 }
 
 #[cfg(test)]

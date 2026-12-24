@@ -24,9 +24,28 @@ fn ioerr(msg: impl Into<String>) -> io::Error {
     io::Error::other(msg.into())
 }
 
+/// Which certificate authorities a request accepts (see `trust.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Roots {
+    /// The built-in roots, then the system's trust store or `SSL_CERT_FILE` / `SSL_CERT_DIR`.
+    BuiltinThenSystem,
+    /// The built-in roots, whatever the environment says.
+    BuiltinOnly,
+}
+
 /// The real transport passed into `Http`.
 pub fn transport(req: &HttpRequest) -> io::Result<HttpResponse> {
-    let bytes = roundtrip(req, usize::MAX)?;
+    text_request(req, Roots::BuiltinThenSystem)
+}
+
+/// [`transport`] for `authproxy update`. A program and its checksums come over the same connection, so a proxy trusted
+/// through the system's store could replace both: updates accept the built-in roots only, like [`fetch_bytes`].
+pub fn update_transport(req: &HttpRequest) -> io::Result<HttpResponse> {
+    text_request(req, Roots::BuiltinOnly)
+}
+
+fn text_request(req: &HttpRequest, roots: Roots) -> io::Result<HttpResponse> {
+    let bytes = roundtrip(req, usize::MAX, roots)?;
     let raw = parse_raw(&bytes)?;
     Ok(HttpResponse {
         status: raw.status,
@@ -44,10 +63,11 @@ pub struct BytesResponse {
 }
 
 /// One request, the body kept as bytes, at most `max_body` bytes of it (a longer answer is an error, never a
-/// silently cut file). Redirects are not followed: the caller reads `Location` and decides.
+/// silently cut file). Redirects are not followed: the caller reads `Location` and decides. Built-in roots only (see
+/// [`update_transport`]).
 pub fn fetch_bytes(req: &HttpRequest, max_body: usize) -> io::Result<BytesResponse> {
     // Headers fit in far less than 64 KiB; the cap bounds what a hostile or broken server can make us buffer.
-    let bytes = roundtrip(req, max_body.saturating_add(64 * 1024))?;
+    let bytes = roundtrip(req, max_body.saturating_add(64 * 1024), Roots::BuiltinOnly)?;
     let raw = parse_raw(&bytes)?;
     if raw.truncated {
         return Err(ioerr("truncated response body"));
@@ -63,7 +83,7 @@ pub fn fetch_bytes(req: &HttpRequest, max_body: usize) -> io::Result<BytesRespon
 }
 
 /// Send `req` and read the raw answer, at most `max` bytes (more is an error).
-fn roundtrip(req: &HttpRequest, max: usize) -> io::Result<Vec<u8>> {
+fn roundtrip(req: &HttpRequest, max: usize, roots: Roots) -> io::Result<Vec<u8>> {
     let (host, port) =
         urlenc::host_port_of(&req.url).ok_or_else(|| ioerr("invalid request URL"))?;
     let is_https = req.url.to_ascii_lowercase().starts_with("https://");
@@ -94,7 +114,7 @@ fn roundtrip(req: &HttpRequest, max: usize) -> io::Result<Vec<u8>> {
     }
 
     if is_https {
-        https_roundtrip(&host, port, &raw, max)
+        https_roundtrip(&host, port, &raw, max, roots)
     } else {
         http_roundtrip(&host, port, &raw, max)
     }
@@ -140,7 +160,13 @@ fn ensure_crypto_provider() {
 /// One request over TLS. The built-in roots are tried first; when they refuse the certificate, the other roots are
 /// loaded (once per process) and the connection is made again with both. A refusal ends the TLS handshake, and rustls
 /// sends no request bytes before the handshake is done, so nothing (no token) reached the refused server.
-fn https_roundtrip(host: &str, port: u16, raw: &[u8], max: usize) -> io::Result<Vec<u8>> {
+fn https_roundtrip(
+    host: &str,
+    port: u16,
+    raw: &[u8],
+    max: usize,
+    roots: Roots,
+) -> io::Result<Vec<u8>> {
     static EXTRA: OnceLock<trust::Extra> = OnceLock::new();
     ensure_crypto_provider();
     let explain = |e: io::Error, extra: Option<&trust::Extra>| match trust::certificate_error(&e) {
@@ -148,6 +174,14 @@ fn https_roundtrip(host: &str, port: u16, raw: &[u8], max: usize) -> io::Result<
         None => e,
     };
 
+    if roots == Roots::BuiltinOnly {
+        return https_attempt(&trust::builtin_config(), host, port, raw, max).map_err(|e| {
+            match trust::certificate_error(&e) {
+                Some(c) => trust::explain_update(host, c),
+                None => e,
+            }
+        });
+    }
     // This network needed the other roots before: start with them.
     if let Some(extra) = EXTRA.get() {
         if let Some(config) = &extra.config {
