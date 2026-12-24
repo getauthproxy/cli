@@ -13,9 +13,9 @@ use crate::httpcore::{HttpRequest, HttpResponse};
 use crate::trust;
 use crate::urlenc;
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Once, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(20);
@@ -131,12 +131,31 @@ fn read_bounded(r: &mut dyn Read, max: usize) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Try each address in turn (a host often has IPv6 addresses first, on networks where IPv6 doesn't work) until one
+/// answers, all within `timeout`: each gets an equal share of the time left, so one that never answers can't use it all.
+/// The last error when none answers; `None` when there is no address.
+fn connect_any<T>(
+    addrs: &[SocketAddr],
+    timeout: Duration,
+    connect: &dyn Fn(&SocketAddr, Duration) -> io::Result<T>,
+) -> io::Result<Option<T>> {
+    let deadline = Instant::now() + timeout;
+    let mut last = None;
+    for (addr, left) in addrs.iter().zip((1..=addrs.len() as u32).rev()) {
+        let share = deadline.saturating_duration_since(Instant::now()) / left;
+        // `connect_timeout` refuses a zero duration.
+        match connect(addr, share.max(Duration::from_millis(1))) {
+            Ok(sock) => return Ok(Some(sock)),
+            Err(e) => last = Some(e),
+        }
+    }
+    last.map_or(Ok(None), Err)
+}
+
 fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
-    let addr = (host, port)
-        .to_socket_addrs()?
-        .next()
+    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    let sock = connect_any(&addrs, CONNECT_TIMEOUT, &TcpStream::connect_timeout)?
         .ok_or_else(|| ioerr(format!("could not resolve {host}")))?;
-    let sock = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
     sock.set_read_timeout(Some(IO_TIMEOUT))?;
     sock.set_write_timeout(Some(IO_TIMEOUT))?;
     Ok(sock)
@@ -355,6 +374,59 @@ mod tests {
         assert_eq!(t.header("location"), Some("https://example.com/x"));
         assert_eq!(t.header("x-authproxy-cli-latest"), Some("0.6.0"));
         assert_eq!(t.body, "ab");
+    }
+
+    fn addrs(ports: &[u16]) -> Vec<SocketAddr> {
+        ports
+            .iter()
+            .map(|p| SocketAddr::from(([127, 0, 0, 1], *p)))
+            .collect()
+    }
+
+    #[test]
+    fn a_dead_first_address_does_not_stop_the_connection() {
+        let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Bound, then closed: nothing listens there any more.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (live_port, dead_port) = (
+            live.local_addr().unwrap().port(),
+            dead.local_addr().unwrap().port(),
+        );
+        drop(dead);
+        let sock = connect_any(
+            &addrs(&[dead_port, live_port]),
+            CONNECT_TIMEOUT,
+            &TcpStream::connect_timeout,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sock.peer_addr().unwrap().port(), live_port);
+    }
+
+    #[test]
+    fn a_silent_address_leaves_time_for_the_others() {
+        let given = std::cell::RefCell::new(Vec::new());
+        let silent = |_: &SocketAddr, share: Duration| -> io::Result<()> {
+            given.borrow_mut().push(share);
+            std::thread::sleep(share);
+            Err(io::ErrorKind::TimedOut.into())
+        };
+        let total = Duration::from_millis(300);
+        connect_any(&addrs(&[1, 2, 3]), total, &silent).unwrap_err();
+        let given = given.into_inner();
+        assert_eq!(given.len(), 3);
+        assert!(given[0] <= total / 3, "{given:?}");
+        assert!(given.iter().sum::<Duration>() <= total + Duration::from_millis(2));
+    }
+
+    #[test]
+    fn the_last_error_is_reported_and_no_address_is_no_error() {
+        let fail = |a: &SocketAddr, _: Duration| -> io::Result<()> {
+            Err(ioerr(format!("port {}", a.port())))
+        };
+        let e = connect_any(&addrs(&[1, 2]), CONNECT_TIMEOUT, &fail).unwrap_err();
+        assert_eq!(e.to_string(), "port 2");
+        assert!(connect_any(&[], CONNECT_TIMEOUT, &fail).unwrap().is_none());
     }
 
     #[test]
