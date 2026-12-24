@@ -7,9 +7,11 @@
 //! Security posture mirrors the TS `fetch` config:
 //!   - the bearer travels only in the `Authorization` header (set by the caller),
 //!   - redirects are NOT followed (`Connection: close`, no `Location` handling),
-//!   - a per-request connect/read timeout bounds a hung connection.
+//!   - a per-request connect/read timeout bounds a hung connection,
+//!   - behind an HTTP proxy (`proxy.rs`), TLS still runs end to end.
 
 use crate::httpcore::{HttpRequest, HttpResponse};
+use crate::proxy;
 use crate::trust;
 use crate::urlenc;
 use std::io::{self, Read, Write};
@@ -152,7 +154,14 @@ fn connect_any<T>(
     last.map_or(Ok(None), Err)
 }
 
+/// A connection to `host:port`, through the proxy the environment names, if any (see `proxy.rs`).
 fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
+    let sock = proxy::settings().open(host, port, IO_TIMEOUT, &connect_directly)?;
+    sock.set_read_timeout(Some(IO_TIMEOUT))?;
+    Ok(sock)
+}
+
+fn connect_directly(host: &str, port: u16) -> io::Result<TcpStream> {
     let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
     let sock = connect_any(&addrs, CONNECT_TIMEOUT, &TcpStream::connect_timeout)?
         .ok_or_else(|| ioerr(format!("could not resolve {host}")))?;

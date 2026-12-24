@@ -19,6 +19,10 @@ fn main() {
         std::process::exit(tunnel::run(&argv[1..], &err));
     }
 
+    if let Some(warning) = authproxy::proxy::settings().warning() {
+        eprintln!("{warning}");
+    }
+
     let current_exe = std::env::current_exe().ok();
     update::remove_stale_old_binary(current_exe.as_deref());
 
