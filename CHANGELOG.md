@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `authproxy` works on networks that re-sign TLS (company inspection proxies, some antivirus programs). When the built-in roots don't recognize a certificate, the operating system's trust store is accepted too, or the PEM files of `SSL_CERT_FILE` / `SSL_CERT_DIR` when one is set. **Such a proxy can read the traffic, tokens included:** `AUTHPROXY_BUILTIN_CA_ONLY=1` trusts the built-in roots only, as before. Verification can't be turned off. New dependency: `rustls-native-certs`.
+
+### Fixed
+
+- A refused certificate is explained (the likely cause, then the fix, naming a broken `SSL_CERT_FILE`) instead of `invalid peer certificate: UnknownIssuer`. While refreshing a sign-in it exits `1`, not `5`: retrying doesn't help.
+- `authproxy tunnel` and `authproxy share` no longer say the connector's repository is coming soon: they show how to install it, with Homebrew too.
+
 ## [0.7.0](https://github.com/getauthproxy/cli/compare/v0.6.0...v0.7.0) - 2026-12-21
 
 ### Added

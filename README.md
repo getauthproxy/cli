@@ -17,7 +17,10 @@ Product documentation: **<https://authproxy.app/docs>**.
 
 > **Tunnels:** AuthProxy Tunnel, which puts a backend on a laptop, a LAN or a container network
 > behind AuthProxy with no inbound port, is run by a separate program, the connector
-> (`authproxy-connector`, with its own releases and container image; repository coming soon).
+> (`authproxy-connector`), with its own repository
+> ([getauthproxy/connector](https://github.com/getauthproxy/connector)), releases and container
+> image. Install it with `brew install getauthproxy/tap/authproxy-connector` or as described in
+> [its documentation](https://authproxy.app/docs/connector).
 > `authproxy tunnel …` is a shortcut to it (see [below](#tunnels-the-connector-shortcut)).
 
 ## Install
@@ -54,8 +57,8 @@ prefer: it is [`install.sh`](install.sh) / [`install.ps1`](install.ps1) in this 
 
 ### Release archives
 
-Each [release](https://github.com/getauthproxy/cli/releases) has an archive per platform, a
-`SHA256SUMS` file, and a signed build-provenance attestation for every file.
+Each [release](https://github.com/getauthproxy/cli/releases) has an archive per platform (and the
+bare binary, which `authproxy update` uses), a `SHA256SUMS` file, and a signed build-provenance attestation for every file.
 
 | Platform | Archive |
 |----------|---------|
@@ -272,6 +275,29 @@ write command with a read-only token) · `4` sign in first (not signed in, or th
 refreshing the sign-in (retry) · `127` `authproxy tunnel` or `authproxy share` could not
 find the connector (otherwise both exit with the connector's own code) · `10` `authproxy update --check` found an update.
 
+### Networks that inspect HTTPS (company proxies)
+
+Some company networks, and some antivirus programs, decrypt HTTPS and sign it again with their own certificate
+authority (CA). `authproxy` works there when this computer trusts that CA:
+
+1. The CA roots built into the binary (Mozilla's set) are always trusted, and tried first.
+2. If they don't recognize the server's certificate, `authproxy` also accepts the operating system's trust store:
+   the macOS keychain's trusted roots, the Windows "Trusted Root Certification Authorities" store, or the Linux
+   distribution's CA bundle. Company-managed computers usually have the CA there already.
+3. `SSL_CERT_FILE` (a PEM file) and `SSL_CERT_DIR` (directories of PEM files) replace the system's store in step 2:
+
+```bash
+SSL_CERT_FILE=/path/to/company-ca.pem authproxy login
+```
+
+> **What this means:** whoever controls a CA in that store can read and change what `authproxy` sends and receives
+> through their proxy, **your AuthProxy tokens included**, as they can for every other program that uses the
+> system's store. To refuse, set `AUTHPROXY_BUILTIN_CA_ONLY=1`: only the built-in roots are trusted, the system's
+> store, `SSL_CERT_FILE` and `SSL_CERT_DIR` are ignored, and `authproxy` stops with an error on such a network.
+
+There is no option to turn certificate verification off. This section is about `authproxy` itself; the connector is
+a separate program with its own documentation.
+
 ### Files
 
 The session lives in `~/.config/authproxy/credentials.json` (`$XDG_CONFIG_HOME` is honoured;
@@ -294,13 +320,18 @@ falls back to it when you are signed out or offline. `update-notice.json` rememb
 - The manifest is treated as data: it only shapes commands and flags, nothing in it is executed,
   and a route path that is not server-relative is refused, so no generated command can send the
   bearer elsewhere.
-- TLS certificates are validated against Mozilla's root set, embedded in the binary. There is no
-  option to turn validation off.
+- TLS certificates are always verified: against Mozilla's root set, embedded in the binary, then, if that is not
+  enough, against the system's trust store or `SSL_CERT_FILE` / `SSL_CERT_DIR` too. A company's inspection proxy
+  trusted there can read the traffic, tokens included; `AUTHPROXY_BUILTIN_CA_ONLY=1` refuses it (see
+  [above](#networks-that-inspect-https-company-proxies)). No request byte is sent before the certificate is
+  accepted, and there is no option to turn verification off.
 - `authproxy update` sends no token anywhere. It downloads only over HTTPS from `github.com` and GitHub's
   release-asset hosts, following at most five redirects and only between those hosts. It replaces a binary only
   after the SHA-256 from the release's `SHA256SUMS` matches and the new binary prints the expected version. It
   never overwrites a Homebrew or cargo install (it runs their own command instead), never asks for `sudo`, and
-  refuses a directory it can't write.
+  refuses a directory it can't write. The binary and `SHA256SUMS` come over the same kind of connection, so an
+  inspection proxy you trust could change both: check the
+  [attestation](#release-archives) from another network if that matters to you.
 
 Report vulnerabilities privately, as described in the
 [security policy](https://github.com/getauthproxy/cli/security/policy).
@@ -338,15 +369,19 @@ token issued for different origins.
 
 Everything is hand-written on the Rust standard library (JSON, argument parsing, URL and form
 encoding, the OAuth 2.1 device-grant flow, the OpenAPI-to-command generator, output, the
-credential store and the HTTP/1.1 client) except TLS:
+credential store and the HTTP/1.1 client) except TLS, SHA-256 and signals:
 
 | Crate | Why |
 |-------|-----|
 | `rustls` (with the `ring` backend) | TLS 1.2 and 1.3 in pure Rust, static-musl friendly |
 | `webpki-roots` | Mozilla's CA roots, compiled into the binary |
+| `rustls-native-certs` | Reads the system's trust store and `SSL_CERT_FILE` / `SSL_CERT_DIR`, only when the built-in roots are not enough |
+| `ring` | SHA-256 of a downloaded release in `authproxy update` (the same `ring` as above) |
+| `ctrlc` | Ctrl-C and termination signals while `authproxy share` runs the connector |
 
-There is no `curl`, no OpenSSL and no system trust store, so the static Linux binary depends on
-no system packages. The crate forbids `unsafe` code; the only `unsafe` is inside the TLS crates.
+There is no `curl` and no OpenSSL, and the system's trust store is optional, so the static Linux
+binary depends on no system packages. The crate forbids `unsafe` code; the only `unsafe` is inside
+its dependencies and the standard library.
 See [BENCHMARKS.md](BENCHMARKS.md) for size, speed and memory figures.
 
 ## Releases
