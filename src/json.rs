@@ -199,15 +199,20 @@ fn write_json_string(out: &mut String, s: &str) {
 /// only need success/failure, never a parse-position diagnostic).
 #[allow(clippy::result_unit_err)]
 pub fn parse(input: &str) -> Result<Json, ()> {
+    parse_or_position(input).map_err(|_| ())
+}
+
+/// [`parse`], for a document a person wrote: the byte where it stops making sense (its length: it ends too early).
+pub fn parse_or_position(input: &str) -> Result<Json, usize> {
     let mut p = Parser {
         b: input.as_bytes(),
         i: 0,
     };
     p.skip_ws();
-    let v = p.parse_value()?;
+    let v = p.parse_value().map_err(|()| p.i.min(input.len()))?;
     p.skip_ws();
     if p.i != p.b.len() {
-        return Err(());
+        return Err(p.i);
     }
     Ok(v)
 }

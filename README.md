@@ -158,6 +158,17 @@ authproxy rate-limit-policies update --org acme --policy team --requests-per-hou
 
 For a number, `""` does the same. For a text or a list, empty and `null` can mean different things: the flag's description says so.
 
+**Objects.** A flag whose help says `<json>` takes JSON: the text itself, `@file.json` to read a file, or `-` for standard
+input. The help lists the keys and shows an example.
+
+```bash
+authproxy access-policies create --org acme --name Team --rules '{"domains":["acme.com"]}'
+authproxy sites update-path-rules --org acme --slug blog --rules @path-rules.json
+```
+
+PowerShell and `cmd.exe` treat quotes differently: a file is the simplest there. `@file` is read only for these flags, and only
+from your command line.
+
 When the API refuses a request, the error names each flag and the reason.
 
 `authproxy help --all` lists every command on one line each, and `authproxy help --json` prints
