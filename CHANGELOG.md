@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/getauthproxy/cli/compare/v0.7.0...v0.8.0) - 2026-12-25
+
+### Breaking
+
+- JSON is printed only with `--json` ([#29](https://github.com/getauthproxy/cli/pull/29)). Some commands, such as `sites list` and `sites get`, used to print JSON without it. They now print text for people. **If a script reads the CLI's output, add `--json`**: that output has not changed.
+
+### Added
+
+- Flags that hold an object take JSON: typed on the command line, from a file (`--rules @rules.json`) or from standard input (`--rules -`) ([#27](https://github.com/getauthproxy/cli/pull/27)). Until now `access-policies create`, `sites update-path-rules` and `sites update-mcp-tool-rules` were refused whatever you typed, and `sites update-backend-auth` and `sites update-identity-assertion` had no flags for their settings. A mistake in the JSON is shown with its place, before anything is sent.
+- On networks that re-sign TLS, the CLI can use the system's trusted certificates, or `SSL_CERT_FILE` ([#20](https://github.com/getauthproxy/cli/pull/20)). `AUTHPROXY_BUILTIN_CA_ONLY=1` turns this off.
+
+### Fixed
+
+- **These commands did not work in 0.7.0 and earlier, and now do** ([#28](https://github.com/getauthproxy/cli/pull/28)). They ended with "Request body must be valid JSON" or "Missing required flag --scope", and changed nothing. The service now accepts them from older versions too, except the rate-limit ones, which need this release. If you used one of them to cut someone's access, check that it was done:
+  - Access: `sites sign-out-all`, `members remove`, `invitations revoke`, `registered-clients revoke-all-tokens`, `access-requests deny`.
+  - Secrets and keys: `registered-clients rotate-secret` (without `--overlap`), `export-destinations rotate-secret`, `sites rotate-identity-key`.
+  - Checks and tokens: `sites verify-origin-protection`, `sites verify-identity-assertion`, `sites mint-test-token`, `sites tunnel-check`, `sites tunnel-connect-ticket`, `export-destinations test`.
+  - Rate limits: `sites attach-rate-limit-policy`, `sites detach-rate-limit-policy`. `access-policies replay` ignored `--scope`.
+- A new secret is always printed ([#29](https://github.com/getauthproxy/cli/pull/29)). `mcp-servers update --rotate-secret true` could change the secret of a server in use without showing it. If that happened to you, rotate it again.
+- After a change, the CLI says what changed. It could say "(no results)" for a change that had worked, and `mcp-servers list-tool-changes` did not show the changes ([#29](https://github.com/getauthproxy/cli/pull/29)).
+- A refused request names the flag and the reason, not only "Request body failed validation" ([#26](https://github.com/getauthproxy/cli/pull/26)).
+- Number flags such as `--requests-per-minute` can be set; they were sent as text and refused. `null` removes a value where the API allows it ([#26](https://github.com/getauthproxy/cli/pull/26)).
+- Commands no longer take several seconds to start ([#25](https://github.com/getauthproxy/cli/pull/25)).
+- When a host has several addresses, the CLI tries each one, not only the first ([#21](https://github.com/getauthproxy/cli/pull/21)).
+
 ## [0.7.0](https://github.com/getauthproxy/cli/compare/v0.6.0...v0.7.0) - 2026-12-21
 
 ### Added
