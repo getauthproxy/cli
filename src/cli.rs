@@ -2848,6 +2848,32 @@ mod tests {
     }
 
     #[test]
+    fn share_mcp_names_its_flag_when_the_type_is_refused() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            let refusal = r#"{"error":"validation_error","message":"Request body failed validation.","issues":[{"path":"siteType","message":"Not available here"}]}"#;
+            let code = run_with(
+                &["share", "--mcp", "--", "npx", "server"],
+                vec![
+                    one_org(),
+                    (
+                        "POST https://dash.authproxy.app/api/acme/shares",
+                        400,
+                        refusal.into(),
+                    ),
+                ],
+                &c,
+            );
+            assert_eq!(code, 1);
+            let err = c.err.borrow().join("\n");
+            assert!(err.contains("--mcp: Not available here"), "{err}");
+            assert!(c.host.started.borrow().is_empty());
+        });
+    }
+
+    #[test]
     fn share_against_a_dashboard_without_it_says_so() {
         let _g = env_lock();
         with_temp_config_dir(|_| {

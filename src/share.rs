@@ -311,6 +311,7 @@ fn api_err(status: u16, body: &Json, what: &str) -> AppError {
                     "name" | "allow" => field.to_string(),
                     "replaceAllow" => "reset-allow".to_string(),
                     "localUrlHint" => "to".to_string(),
+                    "siteType" => "mcp".to_string(),
                     _ => return None,
                 })
             });
