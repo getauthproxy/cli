@@ -695,7 +695,45 @@ fn handle_api_error(status: u16, body: &Json, command: &Command, deps: &Deps) ->
         return 3;
     }
     (deps.err)(&format!("error (HTTP {status}): {message}"));
+    for line in issue_lines(body, &|property| {
+        let flag = command.flags.iter().find(|f| f.property == property)?;
+        Some(flag.name.clone())
+    }) {
+        (deps.err)(&line);
+    }
     1
+}
+
+/// Each problem the API found in the request, one per line, under the flag that carries it: `  --allow (item 2): Not an
+/// email`. `flag_of` gives the flag of a request field. A field that no flag sets keeps its name.
+pub fn issue_lines(body: &Json, flag_of: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    const MAX: usize = 20;
+    let issues = body.get("issues").and_then(Json::as_array).unwrap_or(&[]);
+    let mut lines: Vec<String> = issues
+        .iter()
+        .map(|i| {
+            let why = sanitize(i.get_str("message").unwrap_or("not valid"));
+            let path = i.get_str("path").unwrap_or("");
+            if path.is_empty() {
+                return format!("  {why}");
+            }
+            let (field, inside) = path.split_once('.').unwrap_or((path, ""));
+            let Some(flag) = flag_of(field) else {
+                return format!("  {}: {why}", sanitize(path));
+            };
+            let place = match inside.parse::<usize>() {
+                Ok(n) => format!(" (item {})", n.saturating_add(1)),
+                Err(_) if inside.is_empty() => String::new(),
+                Err(_) => format!(" ({})", sanitize(inside)),
+            };
+            format!("  --{flag}{place}: {why}")
+        })
+        .take(MAX)
+        .collect();
+    if issues.len() > MAX {
+        lines.push(format!("  … and {} more", issues.len() - MAX));
+    }
+    lines
 }
 
 // --------------------------------------------------------------------------
@@ -2042,6 +2080,95 @@ mod tests {
             &future_creds(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_refused_request_names_the_flags() {
+        let flag_of = |f: &str| match f {
+            "allowedEmails" => Some("allowed-emails".to_string()),
+            "rules" => Some("rules".to_string()),
+            _ => None,
+        };
+        let lines = |issues: &str| {
+            let body =
+                format!(r#"{{"message":"Request body failed validation.","issues":{issues}}}"#);
+            issue_lines(&json::parse(&body).unwrap(), &flag_of)
+        };
+        assert_eq!(
+            lines(
+                r#"[{"path":"allowedEmails","message":"Required"},{"path":"allowedEmails.1","message":"Not an email"},
+                {"path":"rules.emails.0","message":"Bad"},{"path":"other.x","message":"Unknown"},{"path":"","message":"Set at least one limit"},{"path":"rules"}]"#
+            ),
+            vec![
+                "  --allowed-emails: Required",
+                "  --allowed-emails (item 2): Not an email",
+                "  --rules (emails.0): Bad",
+                "  other.x: Unknown",
+                "  Set at least one limit",
+                "  --rules: not valid",
+            ]
+        );
+        // The server's text can't drive the terminal, and a long list is cut.
+        assert!(
+            !lines(r#"[{"path":"x","message":"a\u001b]52;c;x\u0007b"}]"#)[0].contains('\u{1b}')
+        );
+        let many = lines(&format!("[{}]", vec![r#"{"message":"m"}"#; 25].join(",")));
+        assert_eq!((many.len(), many[20].as_str()), (21, "  … and 5 more"));
+        assert!(lines("[]").is_empty() && lines("null").is_empty());
+    }
+
+    #[test]
+    fn refusals_reach_the_person_for_commands_and_for_share() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let refusal = |field: &str| {
+                format!(
+                    r#"{{"error":"validation_error","message":"Request body failed validation.","issues":[{{"path":"{field}","message":"Too long"}}]}}"#
+                )
+            };
+            let c = cap();
+            let argv = [
+                "sites",
+                "update-backend",
+                "--org",
+                "acme",
+                "--slug",
+                "s",
+                "--backend-url",
+                "x",
+            ];
+            let manifest = (
+                "GET https://dash.authproxy.app/api/_manifest",
+                200,
+                crate::fixtures::sample_manifest_str().to_string(),
+            );
+            let route = "PATCH https://dash.authproxy.app/api/acme/sites/s/backend";
+            let code = run_with(
+                &argv,
+                vec![manifest, (route, 400, refusal("backendUrl"))],
+                &c,
+            );
+            assert_eq!(code, 1);
+            let err = c.err.borrow().join("\n");
+            assert!(
+                err.contains(
+                    "(HTTP 400): Request body failed validation.\n  --backend-url: Too long"
+                ),
+                "{err}"
+            );
+
+            let c = cap();
+            let route = "POST https://dash.authproxy.app/api/acme/shares";
+            let code = run_with(
+                &["share", "3000"],
+                vec![one_org(), (route, 400, refusal("allow.0"))],
+                &c,
+            );
+            assert_eq!(code, 1);
+            let err = c.err.borrow().join("\n");
+            assert!(err.contains("\n  --allow (item 1): Too long"), "{err}");
+        });
     }
 
     #[test]

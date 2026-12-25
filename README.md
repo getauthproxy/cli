@@ -149,6 +149,17 @@ authproxy sites help                 # the commands of one group (or: authproxy 
 authproxy sites create --help        # one command: description, flags, an example
 ```
 
+**Emptying a field.** An empty value empties it: `--description ""` for a text, `--emails ""` for a list. To remove a value
+altogether (no limit, any host, the default), use `null`. The help shows which flags take it:
+
+```bash
+authproxy rate-limit-policies update --org acme --policy team --requests-per-hour null
+```
+
+For a number, `""` does the same. For a text or a list, empty and `null` can mean different things: the flag's description says so.
+
+When the API refuses a request, the error names each flag and the reason.
+
 `authproxy help --all` lists every command on one line each, and `authproxy help --json` prints
 every command with its flags as JSON, for scripts and agents. A mistyped name gets a "did you
 mean" suggestion.

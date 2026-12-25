@@ -257,7 +257,18 @@ fn api_err(status: u16, body: &Json, what: &str) -> AppError {
         401 => AppError::Relogin(
             "Your session is no longer valid. Run `authproxy login` to sign in again.".into(),
         ),
-        _ => AppError::Generic(format!("{what}: {message}")),
+        _ => {
+            let details = crate::cli::issue_lines(body, &|field| {
+                Some(match field {
+                    "name" | "allow" => field.to_string(),
+                    "replaceAllow" => "reset-allow".to_string(),
+                    "localUrlHint" => "to".to_string(),
+                    _ => return None,
+                })
+            });
+            let lines = std::iter::once(format!("{what}: {message}")).chain(details);
+            AppError::Generic(lines.collect::<Vec<_>>().join("\n"))
+        }
     }
 }
 

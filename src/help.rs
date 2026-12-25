@@ -614,7 +614,8 @@ fn flag_value_label(f: &Flag) -> String {
     } else {
         ""
     };
-    format!("<{inner}>{dots}")
+    let null = if f.nullable { "|null" } else { "" };
+    format!("<{inner}{null}>{dots}")
 }
 
 fn flag_text(f: &Flag, all: &[Command]) -> String {
@@ -635,6 +636,9 @@ fn flag_text(f: &Flag, all: &[Command]) -> String {
     }
     if f.flag_type == FlagType::Array {
         parts.push("Repeat the flag or separate values with commas.".to_string());
+    }
+    if f.nullable {
+        parts.push("`null` removes the value.".to_string());
     }
     parts.join(" ")
 }
@@ -764,6 +768,9 @@ fn flag_json(f: &Flag) -> Json {
             "enum".into(),
             Json::Arr(e.iter().map(|v| Json::Str(v.clone())).collect()),
         ));
+    }
+    if f.nullable {
+        o.push(("nullable".into(), Json::Bool(true)));
     }
     if let Some(d) = &f.description {
         o.push(("description".into(), Json::Str(d.clone())));
@@ -994,6 +1001,22 @@ mod tests {
         let org = text.find("--org <").unwrap();
         let site_type = text.find("--site-type <").unwrap();
         assert!(org < site_type);
+    }
+
+    #[test]
+    fn help_says_how_to_empty_a_nullable_flag() {
+        let mut c = cmds();
+        let i = c.iter().position(|c| c.name == "sites create").unwrap();
+        let f = c[i].flags.iter_mut().find(|f| f.name == "slug").unwrap();
+        f.nullable = true;
+        let text = render_command(&Term::plain(80), &c[i], &c);
+        assert!(text.contains("--slug <string|null>"), "{text}");
+        assert!(text.contains("`null` removes the value."));
+        let json = render_json(&c);
+        assert_eq!(
+            json.matches("\"nullable\":true").count() + json.matches("\"nullable\": true").count(),
+            1
+        );
     }
 
     #[test]

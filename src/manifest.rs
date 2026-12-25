@@ -53,6 +53,8 @@ pub struct Flag {
     pub required: bool,
     pub description: Option<String>,
     pub enum_values: Option<Vec<String>>,
+    /// The API takes `null` here: no value at all (no limit, any host, the default…).
+    pub nullable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -242,6 +244,30 @@ fn join_name(group: &str, action: &str) -> String {
     }
 }
 
+/// What a value looks like when it isn't `null`, and whether it may be. A field that may be null, or that has several
+/// forms, is written `anyOf` / `oneOf`: the first form that isn't null shapes the flag.
+fn unwrap_schema(schema: &Json) -> (&Json, bool) {
+    let mut nullable = matches!(schema.get("type"), Some(Json::Arr(a)) if a.iter().any(|t| t.as_str() == Some("null")));
+    if schema.get("type").is_some() {
+        return (schema, nullable);
+    }
+    let Some(forms) = ["anyOf", "oneOf"]
+        .iter()
+        .find_map(|k| schema.get(k).and_then(Json::as_array))
+    else {
+        return (schema, false);
+    };
+    let is_null = |f: &Json| f.get_str("type") == Some("null");
+    nullable |= forms.iter().any(is_null);
+    match forms.iter().find(|f| !is_null(f)) {
+        Some(form) => {
+            let (inner, inner_nullable) = unwrap_schema(form);
+            (inner, nullable || inner_nullable)
+        }
+        None => (schema, nullable),
+    }
+}
+
 fn schema_type(schema: &Json) -> FlagType {
     let raw = match schema.get("type") {
         Some(Json::Arr(a)) => a.iter().find_map(|x| x.as_str().filter(|&s| s != "null")),
@@ -271,6 +297,8 @@ fn enum_of(schema: &Json) -> Option<Vec<String>> {
 }
 
 fn flag_from_schema(property: &str, schema: &Json, location: Location, required: bool) -> Flag {
+    let outer = schema;
+    let (schema, nullable) = unwrap_schema(outer);
     let flag_type = schema_type(schema);
     let mut flag = Flag {
         name: to_kebab(property),
@@ -281,6 +309,8 @@ fn flag_from_schema(property: &str, schema: &Json, location: Location, required:
         required,
         description: None,
         enum_values: None,
+        // Only a JSON body can hold a null.
+        nullable: nullable && location == Location::Body,
     };
     if flag_type == FlagType::Array {
         if let Some(items) = schema.get("items") {
@@ -295,7 +325,10 @@ fn flag_from_schema(property: &str, schema: &Json, location: Location, required:
     if let Some(e) = enum_of(schema) {
         flag.enum_values = Some(e);
     }
-    if let Some(d) = schema.get_str("description") {
+    if let Some(d) = outer
+        .get_str("description")
+        .or_else(|| schema.get_str("description"))
+    {
         flag.description = Some(d.to_string());
     }
     flag
@@ -531,7 +564,23 @@ fn coerce_scalar(flag: &Flag, ty: FlagType, raw: &str) -> Result<Json, AppError>
 }
 
 /// Coerce a flag's raw string occurrences into the typed JSON value it expects.
+///
+/// Emptying a field: `--description ""` is the empty text and `--emails ""` the empty list. A number has no empty form, so
+/// `""` is null there. Where the API takes null, the word `null` says it for every type: for texts and lists it isn't the
+/// same as empty (a scope that is `null` is inherited, an empty one is none).
 pub fn coerce_flag(flag: &Flag, occurrences: &[String]) -> Result<Json, AppError> {
+    if flag.nullable {
+        if let [only] = occurrences {
+            let word = only.trim();
+            let no_empty_form = matches!(
+                flag.flag_type,
+                FlagType::Number | FlagType::Integer | FlagType::Boolean
+            );
+            if word == "null" || (word.is_empty() && no_empty_form) {
+                return Ok(Json::Null);
+            }
+        }
+    }
     if flag.flag_type == FlagType::Array {
         // Accept repeated flags and/or comma-separated values.
         let mut parts: Vec<Json> = Vec::new();
@@ -921,6 +970,66 @@ mod tests {
         assert!(format!("{err}").contains("not a valid OpenAPI"));
     }
 
+    /// The published document writes a field that may be null, or has two forms, as `anyOf`.
+    #[test]
+    fn nullable_fields_keep_their_type_and_can_be_emptied() {
+        let doc = crate::json::parse(
+            r#"{"paths":{"/api/{org}/limits":{"patch":{"operationId":"limits_update",
+            "parameters":[{"name":"org","in":"path","schema":{"type":"string"}},{"name":"since","in":"query","schema":{"anyOf":[{"type":"integer"},{"type":"null"}]}}],
+            "requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{
+              "perMinute":{"anyOf":[{"type":"integer","minimum":1},{"type":"null"}],"description":"A limit."},
+              "ratio":{"type":["number","null"]},
+              "hosts":{"anyOf":[{"type":"array","items":{"type":"string"}},{"type":"null"}]},
+              "scope":{"anyOf":[{"anyOf":[{"type":"string"},{"type":"string","const":""}]},{"type":"null"}]},
+              "mode":{"anyOf":[{"type":"string","enum":["a","b"]},{"type":"null"}]},
+              "slug":{"anyOf":[{"type":"string"},{"type":"string","const":""}]},
+              "emails":{"type":"array","items":{"type":"string"}},
+              "count":{"type":"integer"}
+            }}}}}}}}}"#,
+        )
+        .unwrap();
+        let c = &build_commands(&doc).unwrap()[0];
+        let sent = |flag: &str, value: &str| -> Result<String, AppError> {
+            let values = [("org", "acme"), (flag, value)].map(|(k, v)| (k.into(), vec![v.into()]));
+            let r = build_request(c, "https://dash.authproxy.app", &values)?;
+            Ok(r.body.map(|b| b.to_compact()).unwrap_or(r.url))
+        };
+        for (flag, value, want) in [
+            // Sent as the text "60" before, which the API refuses.
+            ("per-minute", "60", r#"{"perMinute":60}"#),
+            ("per-minute", "", r#"{"perMinute":null}"#),
+            ("per-minute", "null", r#"{"perMinute":null}"#),
+            ("ratio", "0.5", r#"{"ratio":0.5}"#),
+            ("ratio", "null", r#"{"ratio":null}"#),
+            ("hosts", "a.com,b.com", r#"{"hosts":["a.com","b.com"]}"#),
+            ("hosts", "null", r#"{"hosts":null}"#),
+            ("hosts", "", r#"{"hosts":[]}"#),
+            ("scope", "x", r#"{"scope":"x"}"#),
+            ("scope", "null", r#"{"scope":null}"#),
+            ("scope", "", r#"{"scope":""}"#),
+            ("mode", "null", r#"{"mode":null}"#),
+            // Not nullable: `null` is a text like any other.
+            ("slug", "null", r#"{"slug":"null"}"#),
+            ("slug", "", r#"{"slug":""}"#),
+            ("emails", "", r#"{"emails":[]}"#),
+        ] {
+            assert_eq!(sent(flag, value).unwrap(), want, "--{flag} {value:?}");
+        }
+        for (flag, value) in [
+            ("per-minute", "x"),
+            ("per-minute", "1.5"),
+            ("mode", "c"),
+            ("count", ""),
+            ("count", "null"),
+            // A URL has no null.
+            ("since", "null"),
+        ] {
+            assert!(sent(flag, value).is_err(), "--{flag} {value:?}");
+        }
+        let f = c.flags.iter().find(|f| f.name == "per-minute").unwrap();
+        assert_eq!(f.description.as_deref(), Some("A limit."));
+    }
+
     #[test]
     fn coerce_integers_and_arrays_and_enums() {
         let int = Flag {
@@ -931,6 +1040,7 @@ mod tests {
             items_type: None,
             required: false,
             description: None,
+            nullable: false,
             enum_values: None,
         };
         assert_eq!(
@@ -948,6 +1058,7 @@ mod tests {
             items_type: Some(FlagType::String),
             required: false,
             description: None,
+            nullable: false,
             enum_values: None,
         };
         let got = coerce_flag(&arr, &["a@x.com,b@x.com".into(), "c@x.com".into()]).unwrap();
@@ -968,6 +1079,7 @@ mod tests {
             items_type: None,
             required: false,
             description: None,
+            nullable: false,
             enum_values: Some(vec!["allowed".into(), "blocked".into()]),
         };
         assert_eq!(
