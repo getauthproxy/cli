@@ -149,6 +149,28 @@ authproxy sites help                 # the commands of one group (or: authproxy 
 authproxy sites create --help        # one command: description, flags, an example
 ```
 
+**Emptying a field.** An empty value empties it: `--description ""` for a text, `--emails ""` for a list. To remove a value
+altogether (no limit, any host, the default), use `null`. The help shows which flags take it:
+
+```bash
+authproxy rate-limit-policies update --org acme --policy team --requests-per-hour null
+```
+
+For a number, `""` does the same. For a text or a list, empty and `null` can mean different things: the flag's description says so.
+
+**Objects.** A flag whose help says `<json>` takes JSON: the text itself, `@file.json` to read a file, or `-` for standard
+input. The help lists the keys and shows an example.
+
+```bash
+authproxy access-policies create --org acme --name Team --rules '{"domains":["acme.com"]}'
+authproxy sites update-path-rules --org acme --slug blog --rules @path-rules.json
+```
+
+PowerShell and `cmd.exe` treat quotes differently: a file is the simplest there. `@file` is read only for these flags, and only
+from your command line.
+
+When the API refuses a request, the error names each flag and the reason.
+
 `authproxy help --all` lists every command on one line each, and `authproxy help --json` prints
 every command with its flags as JSON, for scripts and agents. A mistyped name gets a "did you
 mean" suggestion.
@@ -199,6 +221,10 @@ authproxy auth print-access-token --profile work --staging
 It refreshes the token when needed and never asks a question: without a sign-in it exits `4`. Refreshes
 run under a lock (`credentials.lock`), so several commands at once never spend the same refresh token
 (AuthProxy revokes the whole sign-in when one is reused).
+
+Without `--json`, an answer is printed for a person: values, tables, and after a change what was changed. A
+one-time credential is always shown. What is left out is named in a note on stderr. This output may change
+between versions: scripts should use `--json`.
 
 Help and other human output is plain text when stdout is not a terminal or `NO_COLOR` is set,
 and wraps to the terminal width (`COLUMNS` overrides it).

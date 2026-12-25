@@ -53,6 +53,8 @@ pub struct Deps<'a> {
     /// Environment variables the update notice reads (`CI`, `AUTHPROXY_NO_UPDATE_NOTICE`, install-method hints);
     /// injected so tests don't depend on the runner's environment (CI sets `CI=true`).
     pub env: &'a dyn Fn(&str) -> Option<String>,
+    /// The bytes of a file or of stdin that a flag names (`--rules @rules.json`, `--rules -`), up to a size limit.
+    pub read_input: &'a dyn Fn(&manifest::Source) -> std::io::Result<Vec<u8>>,
 }
 
 /// Parse the CLI args and run. Returns a process exit code (0 = success).
@@ -490,10 +492,17 @@ const GLOBAL_FLAGS: &[&str] = &[
     "write",
 ];
 
-fn strip_global_flags(flags: &Flags) -> Vec<(String, Vec<String>)> {
+/// The flags for the API. `--scope`, `--read-only` and `--write` belong to `login`: a command that
+/// has a flag of that name keeps its own.
+fn api_flags(flags: &Flags, command: &Command) -> Vec<(String, Vec<String>)> {
+    const LOGIN: &[&str] = &["scope", "read-only", "write"];
     flags
         .iter()
-        .filter(|(k, _)| !GLOBAL_FLAGS.contains(&k.as_str()))
+        .filter(|(k, _)| {
+            let k = k.as_str();
+            !GLOBAL_FLAGS.contains(&k)
+                || (LOGIN.contains(&k) && command.flags.iter().any(|f| f.name == k))
+        })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
@@ -637,7 +646,9 @@ fn cmd_dynamic(
         }
     };
 
-    let req = manifest::build_request(command, &env.api_base, &strip_global_flags(flags))?;
+    let mut values = api_flags(flags, command);
+    read_json_inputs(command, &mut values, deps)?;
+    let req = manifest::build_request(command, &env.api_base, &values)?;
     let (status, body) = http
         .authed_request(
             &req.url,
@@ -648,10 +659,73 @@ fn cmd_dynamic(
         .map_err(|e| AppError::Generic(e.to_string()))?;
 
     if (200..300).contains(&status) {
-        (deps.out)(&output::render(&body, json));
+        let sent: Vec<&str> = command
+            .flags
+            .iter()
+            .filter(|f| f.location == manifest::Location::Body)
+            .filter(|f| values.iter().any(|(name, _)| *name == f.name))
+            .map(|f| f.property.as_str())
+            .collect();
+        let view = output::View {
+            about: &command.about,
+            sent,
+            write: command.method != "GET",
+            width: deps.term.stdout_tty.then_some(deps.term.width),
+        };
+        let rendered = output::render(&body, json, &view);
+        (deps.out)(&rendered.text);
+        if let Some(note) = rendered.note {
+            (deps.err)(&note);
+        }
         return Ok(0);
     }
     Ok(handle_api_error(status, &body, command, deps))
+}
+
+/// Replaces `@file` and `-` by what they name, for the flags that take JSON.
+fn read_json_inputs(
+    command: &Command,
+    values: &mut [(String, Vec<String>)],
+    deps: &Deps,
+) -> Result<(), AppError> {
+    let mut stdin_for: Option<String> = None;
+    for (name, occurrences) in values {
+        let Some(flag) = command.flags.iter().find(|f| f.name == *name) else {
+            continue;
+        };
+        for raw in occurrences {
+            let Some(source) = manifest::json_source(flag, raw) else {
+                continue;
+            };
+            let from = match &source {
+                manifest::Source::File(path) => sanitize(path),
+                manifest::Source::Stdin => {
+                    if let Some(first) = stdin_for.replace(name.clone()) {
+                        return Err(AppError::Usage(format!(
+                            "only one flag can read standard input (--{first} and --{name} both do)"
+                        )));
+                    }
+                    if deps.term.interactive {
+                        let end = if cfg!(windows) {
+                            "Ctrl-Z, then Enter"
+                        } else {
+                            "Ctrl-D"
+                        };
+                        (deps.err)(&format!("Type the JSON of --{name}, then {end}:"));
+                    }
+                    "standard input".to_string()
+                }
+            };
+            let bytes = (deps.read_input)(&source)
+                .map_err(|e| AppError::Usage(format!("--{name}: can't read {from}: {e}")))?;
+            *raw = String::from_utf8(bytes).map_err(|_| {
+                AppError::Usage(format!(
+                    "--{name}: {from} is not UTF-8 text (save it as UTF-8)"
+                ))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Map an HTTP error to a clear message + exit code (scope/expiry are actionable).
@@ -695,7 +769,45 @@ fn handle_api_error(status: u16, body: &Json, command: &Command, deps: &Deps) ->
         return 3;
     }
     (deps.err)(&format!("error (HTTP {status}): {message}"));
+    for line in issue_lines(body, &|property| {
+        let flag = command.flags.iter().find(|f| f.property == property)?;
+        Some(flag.name.clone())
+    }) {
+        (deps.err)(&line);
+    }
     1
+}
+
+/// Each problem the API found in the request, one per line, under the flag that carries it: `  --allow (item 2): Not an
+/// email`. `flag_of` gives the flag of a request field. A field that no flag sets keeps its name.
+pub fn issue_lines(body: &Json, flag_of: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    const MAX: usize = 20;
+    let issues = body.get("issues").and_then(Json::as_array).unwrap_or(&[]);
+    let mut lines: Vec<String> = issues
+        .iter()
+        .map(|i| {
+            let why = sanitize(i.get_str("message").unwrap_or("not valid"));
+            let path = i.get_str("path").unwrap_or("");
+            if path.is_empty() {
+                return format!("  {why}");
+            }
+            let (field, inside) = path.split_once('.').unwrap_or((path, ""));
+            let Some(flag) = flag_of(field) else {
+                return format!("  {}: {why}", sanitize(path));
+            };
+            let place = match inside.parse::<usize>() {
+                Ok(n) => format!(" (item {})", n.saturating_add(1)),
+                Err(_) if inside.is_empty() => String::new(),
+                Err(_) => format!(" ({})", sanitize(inside)),
+            };
+            format!("  --{flag}{place}: {why}")
+        })
+        .take(MAX)
+        .collect();
+    if issues.len() > MAX {
+        lines.push(format!("  … and {} more", issues.len() - MAX));
+    }
+    lines
 }
 
 // --------------------------------------------------------------------------
@@ -896,6 +1008,7 @@ mod tests {
         answers: RefCell<Vec<Option<String>>>,
         term: std::cell::Cell<Term>,
         host: FakeHost,
+        stdin: RefCell<Vec<u8>>,
         /// Headers on every fake response (ADR-071's release headers).
         headers: RefCell<Vec<(String, String)>>,
     }
@@ -1027,7 +1140,12 @@ mod tests {
             Err(std::io::Error::other(format!("unexpected request: {key}")))
         };
         let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        let read_input = |s: &manifest::Source| match s {
+            manifest::Source::Stdin => Ok(cap.stdin.borrow().clone()),
+            manifest::Source::File(p) => std::fs::read(p),
+        };
         let deps = Deps {
+            read_input: &read_input,
             transport: &transport,
             out: &out,
             err: &err,
@@ -1051,6 +1169,7 @@ mod tests {
             answers: RefCell::new(vec![]),
             term: std::cell::Cell::new(Term::plain(80)),
             host: FakeHost::new(),
+            stdin: RefCell::new(vec![]),
             headers: RefCell::new(vec![]),
         }
     }
@@ -2047,6 +2166,252 @@ mod tests {
             &future_creds(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn empty_bodies_and_a_scope_of_its_own() {
+        const DOC: &str = r#"{"info":{},"paths":{
+          "/api/s/sign-out-all":{"post":{"operationId":"sites_sign_out_all","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","properties":{}}}}}}},
+          "/api/s/ping":{"post":{"operationId":"sites_ping"}},
+          "/api/s/limit":{"post":{"operationId":"sites_limit","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","properties":{"scope":{"type":"string","enum":["caller","site"]}},"required":["scope"]}}}}}}}}"#;
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let send = |argv: &[&str], path: &'static str| {
+                let c = cap();
+                let routes = vec![
+                    (
+                        "GET https://dash.authproxy.app/api/_manifest",
+                        200,
+                        DOC.to_string(),
+                    ),
+                    (path, 200, "{}".to_string()),
+                ];
+                let code = run_with(argv, routes, &c);
+                let requests = c.requests.borrow();
+                let sent = requests.iter().find(|r| r.method == "POST").unwrap();
+                (code, sent.body.clone())
+            };
+            // The API wants a body here: an empty object, not nothing.
+            assert_eq!(
+                send(
+                    &["sites", "sign-out-all"],
+                    "POST https://dash.authproxy.app/api/s/sign-out-all"
+                ),
+                (0, Some("{}".to_string()))
+            );
+            assert_eq!(
+                send(
+                    &["sites", "ping"],
+                    "POST https://dash.authproxy.app/api/s/ping"
+                ),
+                (0, None)
+            );
+            // `--scope` is the login's flag, and this command's own.
+            assert_eq!(
+                send(
+                    &["sites", "limit", "--scope", "caller"],
+                    "POST https://dash.authproxy.app/api/s/limit"
+                ),
+                (0, Some(r#"{"scope":"caller"}"#.to_string()))
+            );
+            // Elsewhere it still isn't sent.
+            assert_eq!(
+                send(
+                    &["sites", "ping", "--scope", "x"],
+                    "POST https://dash.authproxy.app/api/s/ping"
+                ),
+                (0, None)
+            );
+        });
+    }
+
+    #[test]
+    fn the_api_document_says_what_an_answer_is_about() {
+        const DOC: &str = r#"{"info":{},"paths":{"/api/c":{"get":{"operationId":"tools_changes","x-output":["changes.hash"]}}}}"#;
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            let answer = r#"{"sites":[{"slug":"s"}],"changes":[{"hash":"abc"}]}"#;
+            let routes = vec![
+                (
+                    "GET https://dash.authproxy.app/api/_manifest",
+                    200,
+                    DOC.to_string(),
+                ),
+                (
+                    "GET https://dash.authproxy.app/api/c",
+                    200,
+                    answer.to_string(),
+                ),
+            ];
+            assert_eq!(run_with(&["tools", "changes"], routes, &c), 0);
+            let out = c.out.borrow().join("\n");
+            assert!(out.contains("abc") && !out.contains("sites"), "{out}");
+            // What is left out is said on stderr, so a pipe gets the answer only.
+            let err = c.err.borrow().join("\n");
+            assert!(err.contains("Not shown: sites (1)"), "{err}");
+        });
+    }
+
+    #[test]
+    fn json_flags_read_a_file_or_stdin() {
+        const DOC: &str = r#"{"info":{},"paths":{"/api/p":{"post":{"operationId":"policies_create","requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{
+            "rules":{"type":"object"},"more":{"type":"object"},"name":{"type":"string"}}}}}}}}}}"#;
+        let _g = env_lock();
+        with_temp_config_dir(|dir| {
+            signed_in();
+            let file = dir.join("rules.json");
+            let at = format!("@{}", file.display());
+            let send = |args: &[&str], stdin: &[u8]| {
+                let c = cap();
+                *c.stdin.borrow_mut() = stdin.to_vec();
+                let argv: Vec<&str> = ["policies", "create"].iter().chain(args).copied().collect();
+                let routes = vec![
+                    (
+                        "GET https://dash.authproxy.app/api/_manifest",
+                        200,
+                        DOC.to_string(),
+                    ),
+                    (
+                        "POST https://dash.authproxy.app/api/p",
+                        200,
+                        "{}".to_string(),
+                    ),
+                ];
+                let code = run_with(&argv, routes, &c);
+                let sent = c
+                    .requests
+                    .borrow()
+                    .iter()
+                    .find(|r| r.method == "POST")
+                    .and_then(|r| r.body.clone());
+                let err = c.err.borrow().join("\n");
+                (code, sent.unwrap_or_default(), err)
+            };
+            std::fs::write(&file, "\u{feff}{\n \"emails\": [\"a@x.com\"]\n}\n").unwrap();
+            let (code, sent, err) = send(&["--rules", &at], b"");
+            assert_eq!(
+                (code, sent.as_str()),
+                (0, r#"{"rules":{"emails":["a@x.com"]}}"#),
+                "{err}"
+            );
+            let (code, sent, err) = send(&["--rules", "-", "--name", "@x"], b"{\"a\":1}\n");
+            assert_eq!(
+                (code, sent.as_str()),
+                (0, r#"{"rules":{"a":1},"name":"@x"}"#),
+                "{err}"
+            );
+
+            // What a file holds is never read as another file.
+            std::fs::write(&file, &at).unwrap();
+            let (code, sent, err) = send(&["--rules", &at], b"");
+            assert_eq!((code, sent.as_str()), (2, ""));
+            assert!(err.contains("not valid JSON"), "{err}");
+
+            // UTF-16, as some Windows shells write it.
+            std::fs::write(&file, b"\xff\xfe{\0}\0").unwrap();
+            assert!(send(&["--rules", &at], b"").2.contains("not UTF-8"));
+            let (code, sent, err) = send(&["--rules", "@no-such-file.json"], b"");
+            assert_eq!((code, sent.as_str()), (2, ""));
+            assert!(
+                err.contains("--rules: can't read no-such-file.json"),
+                "{err}"
+            );
+            assert!(send(&["--rules", "-", "--more", "-"], b"{}")
+                .2
+                .contains("only one flag"));
+        });
+    }
+
+    #[test]
+    fn a_refused_request_names_the_flags() {
+        let flag_of = |f: &str| match f {
+            "allowedEmails" => Some("allowed-emails".to_string()),
+            "rules" => Some("rules".to_string()),
+            _ => None,
+        };
+        let lines = |issues: &str| {
+            let body =
+                format!(r#"{{"message":"Request body failed validation.","issues":{issues}}}"#);
+            issue_lines(&json::parse(&body).unwrap(), &flag_of)
+        };
+        assert_eq!(
+            lines(
+                r#"[{"path":"allowedEmails","message":"Required"},{"path":"allowedEmails.1","message":"Not an email"},
+                {"path":"rules.emails.0","message":"Bad"},{"path":"other.x","message":"Unknown"},{"path":"","message":"Set at least one limit"},{"path":"rules"}]"#
+            ),
+            vec![
+                "  --allowed-emails: Required",
+                "  --allowed-emails (item 2): Not an email",
+                "  --rules (emails.0): Bad",
+                "  other.x: Unknown",
+                "  Set at least one limit",
+                "  --rules: not valid",
+            ]
+        );
+        // The server's text can't drive the terminal, and a long list is cut.
+        assert!(
+            !lines(r#"[{"path":"x","message":"a\u001b]52;c;x\u0007b"}]"#)[0].contains('\u{1b}')
+        );
+        let many = lines(&format!("[{}]", vec![r#"{"message":"m"}"#; 25].join(",")));
+        assert_eq!((many.len(), many[20].as_str()), (21, "  … and 5 more"));
+        assert!(lines("[]").is_empty() && lines("null").is_empty());
+    }
+
+    #[test]
+    fn refusals_reach_the_person_for_commands_and_for_share() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let refusal = |field: &str| {
+                format!(
+                    r#"{{"error":"validation_error","message":"Request body failed validation.","issues":[{{"path":"{field}","message":"Too long"}}]}}"#
+                )
+            };
+            let c = cap();
+            let argv = [
+                "sites",
+                "update-backend",
+                "--org",
+                "acme",
+                "--slug",
+                "s",
+                "--backend-url",
+                "x",
+            ];
+            let manifest = (
+                "GET https://dash.authproxy.app/api/_manifest",
+                200,
+                crate::fixtures::sample_manifest_str().to_string(),
+            );
+            let route = "PATCH https://dash.authproxy.app/api/acme/sites/s/backend";
+            let code = run_with(
+                &argv,
+                vec![manifest, (route, 400, refusal("backendUrl"))],
+                &c,
+            );
+            assert_eq!(code, 1);
+            let err = c.err.borrow().join("\n");
+            assert!(
+                err.contains(
+                    "(HTTP 400): Request body failed validation.\n  --backend-url: Too long"
+                ),
+                "{err}"
+            );
+
+            let c = cap();
+            let route = "POST https://dash.authproxy.app/api/acme/shares";
+            let code = run_with(
+                &["share", "3000"],
+                vec![one_org(), (route, 400, refusal("allow.0"))],
+                &c,
+            );
+            assert_eq!(code, 1);
+            let err = c.err.borrow().join("\n");
+            assert!(err.contains("\n  --allow (item 1): Too long"), "{err}");
+        });
     }
 
     #[test]

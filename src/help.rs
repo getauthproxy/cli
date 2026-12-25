@@ -620,7 +620,8 @@ fn flag_value_label(f: &Flag) -> String {
     } else {
         ""
     };
-    format!("<{inner}>{dots}")
+    let null = if f.nullable { "|null" } else { "" };
+    format!("<{inner}{null}>{dots}")
 }
 
 fn flag_text(f: &Flag, all: &[Command]) -> String {
@@ -642,11 +643,42 @@ fn flag_text(f: &Flag, all: &[Command]) -> String {
     if f.flag_type == FlagType::Array {
         parts.push("Repeat the flag or separate values with commas.".to_string());
     }
+    if let Some(shape) = &f.shape {
+        let what = if shape.list {
+            "JSON list of objects"
+        } else {
+            "JSON object"
+        };
+        let keys = if shape.keys.is_empty() {
+            String::new()
+        } else {
+            format!(" with {}", sanitize(&shape.keys.join(", ")))
+        };
+        parts.push(format!(
+            "{what}{keys}. `@file.json` reads a file, `-` standard input."
+        ));
+    }
+    if f.nullable {
+        parts.push("`null` removes the value.".to_string());
+    }
     parts.join(" ")
 }
 
-/// A sample value for a required flag in the example invocation.
+/// One argument for a POSIX shell, quoted when it has to be.
+fn shell_quote(value: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._:/@,=+-".contains(c);
+    if !value.is_empty() && value.chars().all(plain) {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+/// A sample value for a flag in the example invocation.
 fn example_value(f: &Flag) -> String {
+    if let Some(v) = &f.example {
+        return shell_quote(&sanitize(v));
+    }
     if let Some(first) = f.enum_values.as_ref().and_then(|e| e.first()) {
         return sanitize(first);
     }
@@ -657,11 +689,11 @@ fn example_value(f: &Flag) -> String {
     }
 }
 
-/// The example invocation (required flags only), as lines that fit `width`: a long one is
+/// The example invocation (the required flags, and those of the API document's example), as lines that fit `width`: a long one is
 /// continued with ` \` (copy-pastes into a POSIX shell), never split inside a flag.
 pub fn example(c: &Command, width: usize) -> Vec<String> {
     let mut parts = vec![format!("authproxy {}", c.name)];
-    for f in c.flags.iter().filter(|f| f.required) {
+    for f in c.flags.iter().filter(|f| f.in_example) {
         parts.push(format!("--{} {}", f.name, example_value(f)));
     }
     let mut lines: Vec<String> = Vec::new();
@@ -770,6 +802,9 @@ fn flag_json(f: &Flag) -> Json {
             "enum".into(),
             Json::Arr(e.iter().map(|v| Json::Str(v.clone())).collect()),
         ));
+    }
+    if f.nullable {
+        o.push(("nullable".into(), Json::Bool(true)));
     }
     if let Some(d) = &f.description {
         o.push(("description".into(), Json::Str(d.clone())));
@@ -1000,6 +1035,44 @@ mod tests {
         let org = text.find("--org <").unwrap();
         let site_type = text.find("--site-type <").unwrap();
         assert!(org < site_type);
+    }
+
+    #[test]
+    fn json_flags_show_their_keys_and_a_quoted_example() {
+        let doc = crate::json::parse(
+            r#"{"paths":{"/api/p":{"post":{"operationId":"policies_create","requestBody":{"content":{"application/json":{"example":{"rules":{"emails":["o'neil@x.com"]}},
+            "schema":{"type":"object","required":["rules"],"properties":{"rules":{"type":"object","required":["b"],"properties":{"a":{"type":"string"},"b":{"type":"string"}}},"list":{"type":"array","items":{"type":"object"}}}}}}}}}}}"#,
+        )
+        .unwrap();
+        let c = crate::manifest::build_commands(&doc).unwrap();
+        let text = render_command(&Term::plain(100), &c[0], &c);
+        assert!(text.contains("--rules <json>"), "{text}");
+        assert!(text.contains("JSON object with b, a."));
+        assert!(text.contains("JSON list of objects."));
+        assert!(text.contains("`@file.json` reads a file"));
+        assert!(
+            text.contains(r#"--rules '{"emails":["o'\''neil@x.com"]}'"#),
+            "{text}"
+        );
+        assert!(!text.contains("--list '"), "not in the example: {text}");
+        assert_eq!(shell_quote("<name>"), "'<name>'");
+        assert_eq!(shell_quote("a@x.com,b:1"), "a@x.com,b:1");
+    }
+
+    #[test]
+    fn help_says_how_to_empty_a_nullable_flag() {
+        let mut c = cmds();
+        let i = c.iter().position(|c| c.name == "sites create").unwrap();
+        let f = c[i].flags.iter_mut().find(|f| f.name == "slug").unwrap();
+        f.nullable = true;
+        let text = render_command(&Term::plain(80), &c[i], &c);
+        assert!(text.contains("--slug <string|null>"), "{text}");
+        assert!(text.contains("`null` removes the value."));
+        let json = render_json(&c);
+        assert_eq!(
+            json.matches("\"nullable\":true").count() + json.matches("\"nullable\": true").count(),
+            1
+        );
     }
 
     #[test]
