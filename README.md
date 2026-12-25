@@ -250,6 +250,7 @@ your `PATH`) until Ctrl-C. The site, its URL and its access log stay after Ctrl-
 |---|---|
 | `--allow <list>` | Emails and `@domains` to **add** (comma-separated, repeatable). `*` and public mail domains (`@gmail.com`) are refused: name the people |
 | `--reset-allow` | The list becomes you + this run's `--allow` |
+| `--email-code` | Also offer sign-in by a one-time code sent by email (below). Off unless you ask for it |
 | `--name <name>` | The project name (default: the current directory's name) |
 | `--org <org>` | The organization (default: your only one; asked in a terminal when you have several) |
 | `--to <url>` | Another local target, such as `https://localhost:8443` |
@@ -262,6 +263,17 @@ authproxy share list           # your shares in the organization
 authproxy share stop <name>    # turn one off (nothing is deleted)
 authproxy share rm <name>      # delete it (owners and admins)
 ```
+
+**Someone without a Google, GitHub or Microsoft account?** Name their address and add `--email-code`:
+
+```bash
+authproxy share 3000 --allow alice@gmail.com --email-code
+```
+
+They type their address on the sign-in page and get a one-time code. Only people named by their **address** can use one, not everyone at an
+`@domain`. A code proves that someone can read that mailbox today, not who they are, and there are few codes a day: the command
+prints how many. The site keeps offering codes on later runs; to stop, detach **Email code** on its Sign-in tab in the dashboard. Where AuthProxy
+doesn't offer codes yet, the command says so.
 
 Like `authproxy tunnel`, `share` gives the connector no credential: the connector uses its own login or reads this
 CLI's session. Without `--rm` (and the browser offer), `authproxy` hands over to the connector as `authproxy tunnel`
