@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/getauthproxy/cli/compare/v0.7.0...v0.8.0) - 2026-12-25
+
+### Added
+
+- flags that hold an object take JSON, a file or standard input ([#27](https://github.com/getauthproxy/cli/pull/27))
+- trust the system's CA store and SSL_CERT_FILE on networks that re-sign TLS ([#20](https://github.com/getauthproxy/cli/pull/20))
+
+### Fixed
+
+- [**breaking**] print answers for people unless --json is given, and never hide a new secret ([#29](https://github.com/getauthproxy/cli/pull/29))
+- sites sign-out-all, members remove and other commands were always refused ([#28](https://github.com/getauthproxy/cli/pull/28))
+- say which flag was refused and why, and let number flags be set and emptied ([#26](https://github.com/getauthproxy/cli/pull/26))
+- commands no longer take several seconds to start ([#25](https://github.com/getauthproxy/cli/pull/25))
+- try every address of a host, not only the first ([#21](https://github.com/getauthproxy/cli/pull/21))
+
 ## [0.7.0](https://github.com/getauthproxy/cli/compare/v0.6.0...v0.7.0) - 2026-12-21
 
 ### Added
