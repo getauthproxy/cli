@@ -492,10 +492,17 @@ const GLOBAL_FLAGS: &[&str] = &[
     "write",
 ];
 
-fn strip_global_flags(flags: &Flags) -> Vec<(String, Vec<String>)> {
+/// The flags for the API. `--scope`, `--read-only` and `--write` belong to `login`: a command that
+/// has a flag of that name keeps its own.
+fn api_flags(flags: &Flags, command: &Command) -> Vec<(String, Vec<String>)> {
+    const LOGIN: &[&str] = &["scope", "read-only", "write"];
     flags
         .iter()
-        .filter(|(k, _)| !GLOBAL_FLAGS.contains(&k.as_str()))
+        .filter(|(k, _)| {
+            let k = k.as_str();
+            !GLOBAL_FLAGS.contains(&k)
+                || (LOGIN.contains(&k) && command.flags.iter().any(|f| f.name == k))
+        })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
 }
@@ -639,7 +646,7 @@ fn cmd_dynamic(
         }
     };
 
-    let mut values = strip_global_flags(flags);
+    let mut values = api_flags(flags, command);
     read_json_inputs(command, &mut values, deps)?;
     let req = manifest::build_request(command, &env.api_base, &values)?;
     let (status, body) = http
@@ -2137,6 +2144,64 @@ mod tests {
             &future_creds(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn empty_bodies_and_a_scope_of_its_own() {
+        const DOC: &str = r#"{"info":{},"paths":{
+          "/api/s/sign-out-all":{"post":{"operationId":"sites_sign_out_all","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","properties":{}}}}}}},
+          "/api/s/ping":{"post":{"operationId":"sites_ping"}},
+          "/api/s/limit":{"post":{"operationId":"sites_limit","requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","properties":{"scope":{"type":"string","enum":["caller","site"]}},"required":["scope"]}}}}}}}}"#;
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let send = |argv: &[&str], path: &'static str| {
+                let c = cap();
+                let routes = vec![
+                    (
+                        "GET https://dash.authproxy.app/api/_manifest",
+                        200,
+                        DOC.to_string(),
+                    ),
+                    (path, 200, "{}".to_string()),
+                ];
+                let code = run_with(argv, routes, &c);
+                let requests = c.requests.borrow();
+                let sent = requests.iter().find(|r| r.method == "POST").unwrap();
+                (code, sent.body.clone())
+            };
+            // The API wants a body here: an empty object, not nothing.
+            assert_eq!(
+                send(
+                    &["sites", "sign-out-all"],
+                    "POST https://dash.authproxy.app/api/s/sign-out-all"
+                ),
+                (0, Some("{}".to_string()))
+            );
+            assert_eq!(
+                send(
+                    &["sites", "ping"],
+                    "POST https://dash.authproxy.app/api/s/ping"
+                ),
+                (0, None)
+            );
+            // `--scope` is the login's flag, and this command's own.
+            assert_eq!(
+                send(
+                    &["sites", "limit", "--scope", "caller"],
+                    "POST https://dash.authproxy.app/api/s/limit"
+                ),
+                (0, Some(r#"{"scope":"caller"}"#.to_string()))
+            );
+            // Elsewhere it still isn't sent.
+            assert_eq!(
+                send(
+                    &["sites", "ping", "--scope", "x"],
+                    "POST https://dash.authproxy.app/api/s/ping"
+                ),
+                (0, None)
+            );
+        });
     }
 
     #[test]

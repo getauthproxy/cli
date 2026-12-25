@@ -96,6 +96,8 @@ pub struct Command {
     pub scope: Option<String>,
     /// The operation's `externalDocs.url`, when it is an https URL.
     pub docs_url: Option<String>,
+    /// The API wants a body, even an empty one.
+    pub needs_body: bool,
     pub flags: Vec<Flag>,
 }
 
@@ -672,6 +674,11 @@ pub fn build_commands(doc: &Json) -> Result<Vec<Command>, AppError> {
                 description: op.get_str("description").map(|s| s.to_string()),
                 scope: scope_of(op),
                 docs_url,
+                needs_body: op
+                    .get("requestBody")
+                    .and_then(|b| b.get("required"))
+                    .and_then(Json::as_bool)
+                    == Some(true),
                 flags,
             });
         }
@@ -979,7 +986,7 @@ pub fn build_request(
     Ok(BuiltRequest {
         url,
         method: command.method.clone(),
-        body: if body.is_empty() {
+        body: if body.is_empty() && !command.needs_body {
             None
         } else {
             Some(Json::Obj(body))
