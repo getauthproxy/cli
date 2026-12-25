@@ -98,6 +98,9 @@ pub const BUILTINS: &[Builtin] = &[
                --allow <list>   Emails and @domains to add (comma-separated, repeatable). `*` and public\n                   \
                mail domains (@gmail.com) are refused: name the people.\n  \
                --reset-allow    The list becomes you + this run's --allow.\n  \
+               --email-code     Also let the people named by their address sign in with a one-time code\n                   \
+               sent to it, without a Google, GitHub or Microsoft account. It proves that\n                   \
+               they can read that mailbox, not who they are, and there are few a day.\n  \
                --name <name>    The project name (default: this directory's name).\n  \
                --org <org>      The organization (default: your only one).\n  \
                --to <url>       Another local target, e.g. https://localhost:8443.\n  \

@@ -2552,6 +2552,136 @@ mod tests {
         });
     }
 
+    /// `SHARED` with codes by email offered, and a domain beside the named address.
+    fn shared_with_codes() -> String {
+        let mut body = json::parse(SHARED).unwrap();
+        if let Json::Obj(fields) = &mut body {
+            fields.retain(|(k, _)| k != "allow" && k != "emailCode");
+            fields.push((
+                "allow".into(),
+                json::parse(r#"{"emails":["alice@gmail.com"],"domains":["myteam.com"]}"#).unwrap(),
+            ));
+            fields.push((
+                "emailCode".into(),
+                json::parse(r#"{"perDay":{"organization":10,"everyone":40}}"#).unwrap(),
+            ));
+        }
+        body.to_compact()
+    }
+    const SHARES: &str = "POST https://dash.authproxy.app/api/acme/shares";
+
+    #[test]
+    fn share_offers_no_code_by_email_unless_asked() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            let argv = ["share", "3000", "--allow", "alice@gmail.com"];
+            assert_eq!(run_with(&argv, vec![one_org(), share_ok()], &c), 0);
+            assert!(body_of(&c, "/api/acme/shares").get("emailCode").is_none());
+            let said = format!("{:?}{:?}", c.out.borrow(), c.err.borrow());
+            assert!(!said.contains("ode"), "{said}");
+        });
+    }
+
+    #[test]
+    fn share_email_code_asks_for_it_and_says_what_it_is_worth() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            // Before the address too: the switch must not swallow it.
+            for argv in [
+                vec![
+                    "share",
+                    "3000",
+                    "--allow",
+                    "alice@gmail.com",
+                    "--email-code",
+                ],
+                vec![
+                    "share",
+                    "--email-code",
+                    "3000",
+                    "--allow",
+                    "alice@gmail.com",
+                ],
+            ] {
+                let c = cap();
+                let answers = vec![one_org(), (SHARES, 200, shared_with_codes())];
+                assert_eq!(run_with(&argv, answers, &c), 0, "{:?}", c.err.borrow());
+                let body = body_of(&c, "/api/acme/shares");
+                assert_eq!(body.get("emailCode").and_then(Json::as_bool), Some(true));
+                let out = c.out.borrow().join("\n");
+                assert!(
+                    out.contains("can read that mailbox today, not who they are"),
+                    "{out}"
+                );
+                assert!(
+                    out.contains("at most 10 a day for your organization, 40 for all of AuthProxy"),
+                    "{out}"
+                );
+                assert!(out.contains("Not for everyone at @myteam.com"), "{out}");
+                assert!(!c.err.borrow().join("\n").contains("doesn't offer codes"));
+            }
+        });
+    }
+
+    #[test]
+    fn share_says_that_codes_are_still_on_from_an_earlier_run() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            let answers = vec![one_org(), (SHARES, 200, shared_with_codes())];
+            assert_eq!(run_with(&["share", "3000"], answers, &c), 0);
+            assert!(body_of(&c, "/api/acme/shares").get("emailCode").is_none());
+            assert!(c.out.borrow().join("\n").contains("Codes by email are on"));
+        });
+    }
+
+    #[test]
+    fn share_email_code_with_a_server_that_ignores_or_refuses_it() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            for extra in [vec![], vec!["--json"]] {
+                let c = cap();
+                let argv = [vec!["share", "3000", "--email-code"], extra].concat();
+                assert_eq!(run_with(&argv, vec![one_org(), share_ok()], &c), 0);
+                assert!(c
+                    .err
+                    .borrow()
+                    .join("\n")
+                    .contains("doesn't offer codes by email yet"));
+            }
+            let c = cap();
+            let refusal = r#"{"message":"Email code is not available in this environment yet","code":"email_code_disabled"}"#;
+            let answers = vec![one_org(), (SHARES, 400, refusal.to_string())];
+            assert_eq!(run_with(&["share", "3000", "--email-code"], answers, &c), 1);
+            assert!(c
+                .err
+                .borrow()
+                .join("\n")
+                .contains("not available in this environment"));
+            assert!(c.host.started.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn share_no_email_code_points_to_the_dashboard() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            assert_eq!(
+                run_with(&["share", "3000", "--no-email-code"], vec![], &c),
+                2
+            );
+            assert!(c.err.borrow().join("\n").contains("Sign-in tab"));
+            assert!(c.requests.borrow().is_empty());
+        });
+    }
+
     #[test]
     fn share_usage_errors_exit_2_without_any_request() {
         let _g = env_lock();

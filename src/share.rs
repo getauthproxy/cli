@@ -65,6 +65,7 @@ pub struct ShareDeps<'a> {
 const SHARE_FLAGS: &[&str] = &[
     "allow",
     "reset-allow",
+    "email-code",
     "name",
     "org",
     "to",
@@ -101,7 +102,7 @@ pub fn run(
     let head: Vec<String> = head
         .iter()
         .map(|a| match a.as_str() {
-            "--rm" | "--reset-allow" | "--open" => format!("{a}=true"),
+            "--rm" | "--reset-allow" | "--email-code" | "--open" => format!("{a}=true"),
             "--no-open" => "--open=false".to_string(),
             _ => a.clone(),
         })
@@ -171,7 +172,13 @@ pub fn allow_entries(flags: &Flags) -> Vec<String> {
 }
 
 /// The `sites_share` request body.
-pub fn share_body(name: &str, target: &str, allow: &[String], reset: bool) -> Json {
+pub fn share_body(
+    name: &str,
+    target: &str,
+    allow: &[String],
+    reset: bool,
+    email_code: bool,
+) -> Json {
     let mut fields = vec![
         ("name".to_string(), Json::Str(name.to_string())),
         ("localUrlHint".to_string(), Json::Str(target.to_string())),
@@ -184,6 +191,9 @@ pub fn share_body(name: &str, target: &str, allow: &[String], reset: bool) -> Js
     }
     if reset {
         fields.push(("replaceAllow".to_string(), Json::Bool(true)));
+    }
+    if email_code {
+        fields.push(("emailCode".to_string(), Json::Bool(true)));
     }
     Json::Obj(fields)
 }
@@ -244,6 +254,43 @@ pub fn who_line(owner: &str, allow: Option<&Json>) -> String {
     parts.join(", ")
 }
 
+/// What to know about codes by email, when the site offers them. The numbers are the server's: they will change.
+pub fn code_lines(body: &Json) -> Vec<String> {
+    let Some(code) = body.get("emailCode").filter(|c| c.is_object()) else {
+        return Vec::new();
+    };
+    let mut lines = vec![
+        "  Codes by email are on: the people named by their address can sign in with a code sent to it.".to_string(),
+        "  ⚠ A code proves that someone can read that mailbox today, not who they are.".to_string(),
+    ];
+    let per_day = |k: &str| {
+        code.get("perDay")
+            .and_then(|p| p.get(k))
+            .and_then(Json::as_i64)
+    };
+    if let (Some(org), Some(all)) = (per_day("organization"), per_day("everyone")) {
+        lines.push(format!(
+            "  ⚠ There are few: at most {org} a day for your organization, {all} for all of AuthProxy together."
+        ));
+    }
+    let domains: Vec<String> = body
+        .get("allow")
+        .and_then(|a| a.get("domains"))
+        .and_then(Json::as_array)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(Json::as_str)
+        .map(|d| format!("@{}", sanitize(d)))
+        .collect();
+    if !domains.is_empty() {
+        lines.push(format!(
+            "  Not for everyone at {}: a code needs the person's own address in --allow.",
+            domains.join(", ")
+        ));
+    }
+    lines
+}
+
 // --------------------------------------------------------------------------
 // API calls
 // --------------------------------------------------------------------------
@@ -262,6 +309,7 @@ fn api_err(status: u16, body: &Json, what: &str) -> AppError {
                 Some(match field {
                     "name" | "allow" => field.to_string(),
                     "replaceAllow" => "reset-allow".to_string(),
+                    "emailCode" => "email-code".to_string(),
                     "localUrlHint" => "to".to_string(),
                     _ => return None,
                 })
@@ -363,6 +411,13 @@ fn cmd_share(
     }
     let allow = allow_entries(flags);
     let reset = args::has_flag(flags, "reset-allow");
+    // Never offered unless asked for, and never taken away here: the site may offer codes since an earlier run or the dashboard.
+    let email_code = args::has_flag(flags, "email-code");
+    if flags.get("email-code").is_some() && !email_code {
+        return Err(AppError::Usage(
+            "to stop offering codes by email, detach Email code on the site's Sign-in tab in the dashboard".into(),
+        ));
+    }
     let json = args::has_flag(flags, "json");
     let org = pick_org(env, flags, bearer, http, d)?;
     let name = args::flag_value(flags, "name", None)
@@ -376,7 +431,7 @@ fn cmd_share(
         http,
         &url,
         "POST",
-        Some(&share_body(&name, &target, &allow, reset)),
+        Some(&share_body(&name, &target, &allow, reset, email_code)),
         bearer,
     )?;
     if !(200..300).contains(&status) {
@@ -426,12 +481,20 @@ fn cmd_share(
             "  Who can sign in: {}",
             who_line(&owner, body.get("allow"))
         ));
+        for line in code_lines(&body) {
+            (d.out)(&line);
+        }
         if body.get("enabledAgain").and_then(Json::as_bool) == Some(true) {
             (d.out)("  The site was turned off; it's on again.");
         }
         if body.get("ownerReadded").and_then(Json::as_bool) == Some(true) {
             (d.out)("  You were missing from the list; you're back in.");
         }
+    }
+
+    // Said on stderr, so `--json` hears it too: an AuthProxy that doesn't know the option ignores it.
+    if email_code && !body.get("emailCode").is_some_and(Json::is_object) {
+        (d.err)("⚠ This AuthProxy doesn't offer codes by email yet: people sign in with Google, GitHub or Microsoft.");
     }
 
     // The connector.
