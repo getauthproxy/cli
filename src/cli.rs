@@ -53,6 +53,8 @@ pub struct Deps<'a> {
     /// Environment variables the update notice reads (`CI`, `AUTHPROXY_NO_UPDATE_NOTICE`, install-method hints);
     /// injected so tests don't depend on the runner's environment (CI sets `CI=true`).
     pub env: &'a dyn Fn(&str) -> Option<String>,
+    /// The bytes of a file or of stdin that a flag names (`--rules @rules.json`, `--rules -`), up to a size limit.
+    pub read_input: &'a dyn Fn(&manifest::Source) -> std::io::Result<Vec<u8>>,
 }
 
 /// Parse the CLI args and run. Returns a process exit code (0 = success).
@@ -637,7 +639,9 @@ fn cmd_dynamic(
         }
     };
 
-    let req = manifest::build_request(command, &env.api_base, &strip_global_flags(flags))?;
+    let mut values = strip_global_flags(flags);
+    read_json_inputs(command, &mut values, deps)?;
+    let req = manifest::build_request(command, &env.api_base, &values)?;
     let (status, body) = http
         .authed_request(
             &req.url,
@@ -652,6 +656,52 @@ fn cmd_dynamic(
         return Ok(0);
     }
     Ok(handle_api_error(status, &body, command, deps))
+}
+
+/// Replaces `@file` and `-` by what they name, for the flags that take JSON.
+fn read_json_inputs(
+    command: &Command,
+    values: &mut [(String, Vec<String>)],
+    deps: &Deps,
+) -> Result<(), AppError> {
+    let mut stdin_for: Option<String> = None;
+    for (name, occurrences) in values {
+        let Some(flag) = command.flags.iter().find(|f| f.name == *name) else {
+            continue;
+        };
+        for raw in occurrences {
+            let Some(source) = manifest::json_source(flag, raw) else {
+                continue;
+            };
+            let from = match &source {
+                manifest::Source::File(path) => sanitize(path),
+                manifest::Source::Stdin => {
+                    if let Some(first) = stdin_for.replace(name.clone()) {
+                        return Err(AppError::Usage(format!(
+                            "only one flag can read standard input (--{first} and --{name} both do)"
+                        )));
+                    }
+                    if deps.term.interactive {
+                        let end = if cfg!(windows) {
+                            "Ctrl-Z, then Enter"
+                        } else {
+                            "Ctrl-D"
+                        };
+                        (deps.err)(&format!("Type the JSON of --{name}, then {end}:"));
+                    }
+                    "standard input".to_string()
+                }
+            };
+            let bytes = (deps.read_input)(&source)
+                .map_err(|e| AppError::Usage(format!("--{name}: can't read {from}: {e}")))?;
+            *raw = String::from_utf8(bytes).map_err(|_| {
+                AppError::Usage(format!(
+                    "--{name}: {from} is not UTF-8 text (save it as UTF-8)"
+                ))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Map an HTTP error to a clear message + exit code (scope/expiry are actionable).
@@ -934,6 +984,7 @@ mod tests {
         answers: RefCell<Vec<Option<String>>>,
         term: std::cell::Cell<Term>,
         host: FakeHost,
+        stdin: RefCell<Vec<u8>>,
         /// Headers on every fake response (ADR-071's release headers).
         headers: RefCell<Vec<(String, String)>>,
     }
@@ -1060,7 +1111,12 @@ mod tests {
             Err(std::io::Error::other(format!("unexpected request: {key}")))
         };
         let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        let read_input = |s: &manifest::Source| match s {
+            manifest::Source::Stdin => Ok(cap.stdin.borrow().clone()),
+            manifest::Source::File(p) => std::fs::read(p),
+        };
         let deps = Deps {
+            read_input: &read_input,
             transport: &transport,
             out: &out,
             err: &err,
@@ -1084,6 +1140,7 @@ mod tests {
             answers: RefCell::new(vec![]),
             term: std::cell::Cell::new(Term::plain(80)),
             host: FakeHost::new(),
+            stdin: RefCell::new(vec![]),
             headers: RefCell::new(vec![]),
         }
     }
@@ -2080,6 +2137,76 @@ mod tests {
             &future_creds(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn json_flags_read_a_file_or_stdin() {
+        const DOC: &str = r#"{"info":{},"paths":{"/api/p":{"post":{"operationId":"policies_create","requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{
+            "rules":{"type":"object"},"more":{"type":"object"},"name":{"type":"string"}}}}}}}}}}"#;
+        let _g = env_lock();
+        with_temp_config_dir(|dir| {
+            signed_in();
+            let file = dir.join("rules.json");
+            let at = format!("@{}", file.display());
+            let send = |args: &[&str], stdin: &[u8]| {
+                let c = cap();
+                *c.stdin.borrow_mut() = stdin.to_vec();
+                let argv: Vec<&str> = ["policies", "create"].iter().chain(args).copied().collect();
+                let routes = vec![
+                    (
+                        "GET https://dash.authproxy.app/api/_manifest",
+                        200,
+                        DOC.to_string(),
+                    ),
+                    (
+                        "POST https://dash.authproxy.app/api/p",
+                        200,
+                        "{}".to_string(),
+                    ),
+                ];
+                let code = run_with(&argv, routes, &c);
+                let sent = c
+                    .requests
+                    .borrow()
+                    .iter()
+                    .find(|r| r.method == "POST")
+                    .and_then(|r| r.body.clone());
+                let err = c.err.borrow().join("\n");
+                (code, sent.unwrap_or_default(), err)
+            };
+            std::fs::write(&file, "\u{feff}{\n \"emails\": [\"a@x.com\"]\n}\n").unwrap();
+            let (code, sent, err) = send(&["--rules", &at], b"");
+            assert_eq!(
+                (code, sent.as_str()),
+                (0, r#"{"rules":{"emails":["a@x.com"]}}"#),
+                "{err}"
+            );
+            let (code, sent, err) = send(&["--rules", "-", "--name", "@x"], b"{\"a\":1}\n");
+            assert_eq!(
+                (code, sent.as_str()),
+                (0, r#"{"rules":{"a":1},"name":"@x"}"#),
+                "{err}"
+            );
+
+            // What a file holds is never read as another file.
+            std::fs::write(&file, &at).unwrap();
+            let (code, sent, err) = send(&["--rules", &at], b"");
+            assert_eq!((code, sent.as_str()), (2, ""));
+            assert!(err.contains("not valid JSON"), "{err}");
+
+            // UTF-16, as some Windows shells write it.
+            std::fs::write(&file, b"\xff\xfe{\0}\0").unwrap();
+            assert!(send(&["--rules", &at], b"").2.contains("not UTF-8"));
+            let (code, sent, err) = send(&["--rules", "@no-such-file.json"], b"");
+            assert_eq!((code, sent.as_str()), (2, ""));
+            assert!(
+                err.contains("--rules: can't read no-such-file.json"),
+                "{err}"
+            );
+            assert!(send(&["--rules", "-", "--more", "-"], b"{}")
+                .2
+                .contains("only one flag"));
+        });
     }
 
     #[test]

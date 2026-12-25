@@ -18,6 +18,8 @@ pub enum FlagType {
     Integer,
     Boolean,
     Array,
+    /// An object or a list of objects, given as JSON text ([`json_flag`]).
+    Json,
 }
 
 impl FlagType {
@@ -28,6 +30,7 @@ impl FlagType {
             FlagType::Integer => "integer",
             FlagType::Boolean => "boolean",
             FlagType::Array => "array",
+            FlagType::Json => "json",
         }
     }
 }
@@ -55,6 +58,21 @@ pub struct Flag {
     pub enum_values: Option<Vec<String>>,
     /// The API takes `null` here: no value at all (no limit, any host, the default…).
     pub nullable: bool,
+    /// `Json` flags: what the JSON has to be.
+    pub shape: Option<JsonShape>,
+    /// A value for the help's example, as typed (before quoting): the API document's own, else one made from the schema of
+    /// a `Json` flag.
+    pub example: Option<String>,
+    /// The example shows this flag: it is required, or the API document gives it a value.
+    pub in_example: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonShape {
+    /// A list of objects, else one object.
+    pub list: bool,
+    /// The keys of the object, the required ones first.
+    pub keys: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -268,6 +286,157 @@ fn unwrap_schema(schema: &Json) -> (&Json, bool) {
     }
 }
 
+/// Every form a value can take, except null.
+fn forms(schema: &Json) -> Vec<&Json> {
+    if schema.get("type").is_none() {
+        for k in ["anyOf", "oneOf"] {
+            if let Some(list) = schema.get(k).and_then(Json::as_array) {
+                return list
+                    .iter()
+                    .filter(|f| f.get_str("type") != Some("null"))
+                    .flat_map(forms)
+                    .collect();
+            }
+        }
+    }
+    vec![schema]
+}
+
+fn is_type(schema: &Json, name: &str) -> bool {
+    match schema.get("type") {
+        Some(Json::Str(s)) => s == name,
+        Some(Json::Arr(a)) => a.iter().any(|t| t.as_str() == Some(name)),
+        _ => false,
+    }
+}
+
+fn strings<'a>(schema: &'a Json, key: &str) -> Vec<&'a str> {
+    let list = schema.get(key).and_then(Json::as_array).unwrap_or(&[]);
+    list.iter().filter_map(Json::as_str).collect()
+}
+
+/// The shape of a value that only JSON text can give: an object, or a list whose items are always objects. A list whose
+/// items can also be texts stays a list of texts.
+fn json_shape(schema: &Json) -> Option<JsonShape> {
+    let all = forms(schema);
+    let list = all.iter().any(|f| is_type(f, "array"));
+    let objects: Vec<&Json> = if list {
+        all.iter()
+            .filter_map(|f| f.get("items"))
+            .flat_map(forms)
+            .collect()
+    } else {
+        all
+    };
+    if objects.is_empty() || !objects.iter().all(|o| is_type(o, "object")) {
+        return None;
+    }
+    let mut keys: Vec<String> = Vec::new();
+    let required = objects.iter().flat_map(|o| strings(o, "required"));
+    let others = objects.iter().flat_map(|o| match o.get("properties") {
+        Some(Json::Obj(p)) => p.iter().map(|(k, _)| k.as_str()).collect(),
+        _ => Vec::new(),
+    });
+    for k in required.chain(others) {
+        if !keys.iter().any(|x| x == k) {
+            keys.push(k.to_string());
+        }
+    }
+    Some(JsonShape { list, keys })
+}
+
+/// A small value of this shape: the required keys, else the first one.
+fn sample(schema: &Json) -> Json {
+    let all = forms(schema);
+    let s = all.first().copied().unwrap_or(schema);
+    if let Some(v) = s.get("const") {
+        return v.clone();
+    }
+    if let Some(v) = strings(s, "enum").first() {
+        return Json::Str(v.to_string());
+    }
+    if is_type(s, "object") {
+        let required = strings(s, "required");
+        let Some(Json::Obj(props)) = s.get("properties") else {
+            return Json::Obj(Vec::new());
+        };
+        return Json::Obj(
+            props
+                .iter()
+                .enumerate()
+                .filter(|(i, (k, _))| {
+                    required.contains(&k.as_str()) || (required.is_empty() && *i == 0)
+                })
+                .map(|(_, (k, v))| (k.clone(), sample(v)))
+                .collect(),
+        );
+    }
+    if is_type(s, "array") {
+        return Json::Arr(s.get("items").map(sample).into_iter().collect());
+    }
+    if is_type(s, "integer") || is_type(s, "number") {
+        return s.get("minimum").cloned().unwrap_or(num_from_f64(1.0));
+    }
+    if is_type(s, "boolean") {
+        return Json::Bool(true);
+    }
+    Json::Str("…".to_string())
+}
+
+/// The properties of a request body, with which are required. A body that has several forms (`{method: "none"}`, or
+/// `{method: "shared_secret", rotate, config}`) gives the flags of all of them: a flag is required when every form
+/// requires it, and the values that tell the forms apart become its choices.
+fn body_properties(schema: &Json) -> Vec<(String, Json, bool)> {
+    let bodies = forms(schema);
+    let mut out: Vec<(String, Json, bool)> = Vec::new();
+    for body in &bodies {
+        let Some(Json::Obj(props)) = body.get("properties") else {
+            continue;
+        };
+        for (name, _) in props {
+            if out.iter().any(|(n, _, _)| n == name) {
+                continue;
+            }
+            let found: Vec<&Json> = bodies
+                .iter()
+                .filter_map(|b| b.get("properties")?.get(name))
+                .collect();
+            let required = bodies
+                .iter()
+                .all(|b| strings(b, "required").contains(&name.as_str()));
+            let choices: Vec<&Json> = found.iter().filter_map(|p| p.get("const")).collect();
+            let schema = match found.as_slice() {
+                [one] => (*one).clone(),
+                _ if choices.len() == found.len() => Json::Obj(vec![
+                    ("type".into(), Json::Str("string".into())),
+                    (
+                        "enum".into(),
+                        Json::Arr(choices.into_iter().cloned().collect()),
+                    ),
+                ]),
+                several => Json::Obj(vec![(
+                    "anyOf".into(),
+                    Json::Arr(several.iter().map(|s| (*s).clone()).collect()),
+                )]),
+            };
+            out.push((name.clone(), schema, required));
+        }
+    }
+    out
+}
+
+/// A value of the API document's example, as a person types it.
+fn typed(value: &Json) -> String {
+    match value {
+        Json::Arr(items) if items.iter().all(|i| i.as_str().is_some()) => {
+            let texts: Vec<&str> = items.iter().filter_map(Json::as_str).collect();
+            texts.join(",")
+        }
+        Json::Arr(_) | Json::Obj(_) => value.to_compact(),
+        other => json_scalar_string(other),
+    }
+}
+
 fn schema_type(schema: &Json) -> FlagType {
     let raw = match schema.get("type") {
         Some(Json::Arr(a)) => a.iter().find_map(|x| x.as_str().filter(|&s| s != "null")),
@@ -299,7 +468,11 @@ fn enum_of(schema: &Json) -> Option<Vec<String>> {
 fn flag_from_schema(property: &str, schema: &Json, location: Location, required: bool) -> Flag {
     let outer = schema;
     let (schema, nullable) = unwrap_schema(outer);
-    let flag_type = schema_type(schema);
+    let shape = json_shape(outer);
+    let flag_type = match shape {
+        Some(_) => FlagType::Json,
+        None => schema_type(schema),
+    };
     let mut flag = Flag {
         name: to_kebab(property),
         location,
@@ -311,6 +484,9 @@ fn flag_from_schema(property: &str, schema: &Json, location: Location, required:
         enum_values: None,
         // Only a JSON body can hold a null.
         nullable: nullable && location == Location::Body,
+        example: shape.is_some().then(|| sample(outer).to_compact()),
+        in_example: required,
+        shape,
     };
     if flag_type == FlagType::Array {
         if let Some(items) = schema.get("items") {
@@ -330,6 +506,12 @@ fn flag_from_schema(property: &str, schema: &Json, location: Location, required:
         .or_else(|| schema.get_str("description"))
     {
         flag.description = Some(d.to_string());
+    } else if let Some(items) = schema.get("items") {
+        // A list of texts that says how to write one (`<hash>:<tool>`).
+        let text = forms(items).into_iter().find(|f| is_type(f, "string"));
+        flag.description = text
+            .and_then(|t| t.get_str("description"))
+            .map(str::to_string);
     }
     flag
 }
@@ -344,10 +526,14 @@ fn is_safe_path(path: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '{' | '}' | '-' | '/'))
 }
 
+fn request_body(op: &Json) -> Option<&Json> {
+    op.get("requestBody")?
+        .get("content")?
+        .get("application/json")
+}
+
 fn request_body_schema(op: &Json) -> Option<&Json> {
-    let rb = op.get("requestBody")?;
-    let content = rb.get("content")?;
-    let json = content.get("application/json")?;
+    let json = request_body(op)?;
     let schema = json.get("schema")?;
     if schema.is_object() {
         Some(schema)
@@ -452,27 +638,16 @@ pub fn build_commands(doc: &Json) -> Result<Vec<Command>, AppError> {
 
             // Request body (application/json object).
             if let Some(body_schema) = request_body_schema(op) {
-                if let Some(Json::Obj(props)) = body_schema.get("properties") {
-                    let required_set: Vec<String> = match body_schema.get("required") {
-                        Some(Json::Arr(a)) => a
-                            .iter()
-                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                            .collect(),
-                        _ => Vec::new(),
-                    };
-                    for (prop, s_raw) in props {
-                        let empty = Json::Obj(vec![]);
-                        let s = if s_raw.is_object() { s_raw } else { &empty };
-                        let flag = flag_from_schema(
-                            prop,
-                            s,
-                            Location::Body,
-                            required_set.iter().any(|r| r == prop),
-                        );
-                        if !seen.iter().any(|x| x == &flag.name) {
-                            seen.push(flag.name.clone());
-                            flags.push(flag);
-                        }
+                let example = request_body(op).and_then(|b| b.get("example"));
+                for (prop, schema, required) in body_properties(body_schema) {
+                    let mut flag = flag_from_schema(&prop, &schema, Location::Body, required);
+                    if let Some(v) = example.and_then(|e| e.get(&prop)) {
+                        flag.example = Some(typed(v));
+                        flag.in_example = true;
+                    }
+                    if !seen.iter().any(|x| x == &flag.name) {
+                        seen.push(flag.name.clone());
+                        flags.push(flag);
                     }
                 }
             }
@@ -547,6 +722,7 @@ fn coerce_scalar(flag: &Flag, ty: FlagType, raw: &str) -> Result<Json, AppError>
                 flag.name, raw
             ))),
         },
+        FlagType::Json => json_value(flag, raw),
         _ => {
             if let Some(allowed) = &flag.enum_values {
                 if !allowed.iter().any(|a| a == raw) {
@@ -561,6 +737,84 @@ fn coerce_scalar(flag: &Flag, ty: FlagType, raw: &str) -> Result<Json, AppError>
             Ok(Json::Str(raw.to_string()))
         }
     }
+}
+
+/// Where a `Json` flag's text comes from, when it isn't the argument itself.
+#[derive(Debug, PartialEq)]
+pub enum Source<'a> {
+    /// `@rules.json`
+    File(&'a str),
+    /// `-`
+    Stdin,
+}
+
+/// `@file` and `-`, for `Json` flags only: `@` starts an ordinary value elsewhere (`--domains @acme.com`). Called on the
+/// command line's own arguments, never on anything the API sent.
+pub fn json_source<'a>(flag: &Flag, raw: &'a str) -> Option<Source<'a>> {
+    if flag.flag_type != FlagType::Json {
+        return None;
+    }
+    match raw.strip_prefix('@') {
+        Some(path) => Some(Source::File(path)),
+        None => (raw == "-").then_some(Source::Stdin),
+    }
+}
+
+/// JSON text, checked for its syntax and its outer shape. The API checks the rest.
+fn json_value(flag: &Flag, raw: &str) -> Result<Json, AppError> {
+    // Some Windows editors start a file with a byte order mark.
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let value = crate::json::parse_or_position(text).map_err(|at| {
+        AppError::Usage(format!(
+            "--{} is not valid JSON: {}\nNames and texts need double quotes. If your shell removes them, put the JSON in a file: --{} @file.json",
+            flag.name,
+            json_place(text, at),
+            flag.name
+        ))
+    })?;
+    let list = flag.shape.as_ref().is_some_and(|s| s.list);
+    let ok = match &value {
+        Json::Arr(items) => list && items.iter().all(Json::is_object),
+        other => !list && other.is_object(),
+    };
+    if !ok {
+        return Err(AppError::Usage(format!(
+            "--{} takes {}, for example {}",
+            flag.name,
+            if list {
+                "a JSON list of objects"
+            } else {
+                "a JSON object"
+            },
+            flag.example.as_deref().unwrap_or("{}")
+        )));
+    }
+    Ok(value)
+}
+
+/// `line 2, column 9, near `emails: […``
+fn json_place(text: &str, at: usize) -> String {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    if text[at..].trim().is_empty() {
+        return "it ends too early (a missing quote, bracket or brace?)".to_string();
+    }
+    let before = &text[..at];
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    let near: String = text[at..]
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(20)
+        .collect();
+    format!(
+        "line {line}, column {column}, near `{}`",
+        crate::output::sanitize(&near)
+    )
 }
 
 /// Coerce a flag's raw string occurrences into the typed JSON value it expects.
@@ -597,6 +851,13 @@ pub fn coerce_flag(flag: &Flag, occurrences: &[String]) -> Result<Json, AppError
             }
         }
         return Ok(Json::Arr(parts));
+    }
+    if flag.flag_type == FlagType::Json && occurrences.len() > 1 {
+        return Err(AppError::Usage(format!(
+            "--{} was given {} times: put everything in one JSON value",
+            flag.name,
+            occurrences.len()
+        )));
     }
     let last = occurrences
         .last()
@@ -1030,6 +1291,194 @@ mod tests {
         assert_eq!(f.description.as_deref(), Some("A limit."));
     }
 
+    fn json_commands() -> Vec<Command> {
+        let doc = crate::json::parse(
+            r#"{"paths":{
+            "/api/policies":{"post":{"operationId":"policies_create","requestBody":{"content":{"application/json":{
+              "example":{"name":"Team","rules":{"domains":["acme.com"]},"emails":["a@x.com","b@x.com"]},
+              "schema":{"type":"object","required":["name","rules"],"properties":{
+                "name":{"type":"string"},"emails":{"type":"array","items":{"type":"string"}},
+                "rules":{"type":"object","properties":{"emails":{"type":"array","items":{"type":"string"}},"domains":{"type":"array"}}},
+                "filter":{"anyOf":[{"type":"object","properties":{"x":{"type":"integer","minimum":3}}},{"type":"null"}]},
+                "paths":{"type":"array","items":{"type":"object","required":["path","action"],"properties":{"methods":{"type":"array"},"path":{"type":"string"},"action":{"type":"string","enum":["public","restrict"]}}}},
+                "changes":{"type":"array","items":{"anyOf":[{"type":"object"},{"type":"string","description":"Written <hash>:<tool>."}]}}
+              }}}}}}},
+            "/api/auth":{"patch":{"operationId":"auths_update","requestBody":{"content":{"application/json":{"schema":{"oneOf":[
+              {"type":"object","required":["method"],"properties":{"method":{"type":"string","const":"none"}}},
+              {"type":"object","required":["method"],"properties":{"method":{"type":"string","const":"secret"},"rotate":{"type":"boolean"},"config":{"type":"object","properties":{"headerName":{"type":"string"}}}}},
+              {"type":"object","required":["method","config"],"properties":{"method":{"type":"string","const":"exchange"},"config":{"type":"object","required":["provider"],"properties":{"provider":{"type":"string"}}}}}
+            ]}}}}}}}}"#,
+        )
+        .unwrap();
+        build_commands(&doc).unwrap()
+    }
+
+    fn body(c: &Command, values: &[(&str, &str)]) -> Result<String, AppError> {
+        let values: Vec<_> = values
+            .iter()
+            .map(|(k, v)| (k.to_string(), vec![v.to_string()]))
+            .collect();
+        let r = build_request(c, "https://dash.authproxy.app", &values)?;
+        Ok(r.body.unwrap().to_compact())
+    }
+
+    fn message(r: Result<String, AppError>) -> String {
+        match r {
+            Err(AppError::Usage(m)) => m,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn objects_are_given_as_json() {
+        let all = json_commands();
+        let c = all.iter().find(|c| c.name == "policies create").unwrap();
+        let with = |flag: &str, v: &str| match flag {
+            "rules" => body(c, &[("name", "T"), ("rules", v)]),
+            _ => body(c, &[("name", "T"), ("rules", "{}"), (flag, v)]),
+        };
+        assert_eq!(
+            with("rules", r#" {"emails": ["a@x.com"], "n": 1.50} "#).unwrap(),
+            r#"{"name":"T","rules":{"emails":["a@x.com"],"n":1.50}}"#
+        );
+        assert_eq!(
+            with("paths", r#"[{"path":"/health","action":"public"}]"#).unwrap(),
+            r#"{"name":"T","rules":{},"paths":[{"path":"/health","action":"public"}]}"#
+        );
+        assert_eq!(
+            with("paths", "[]").unwrap(),
+            r#"{"name":"T","rules":{},"paths":[]}"#
+        );
+        assert_eq!(
+            with("filter", "null").unwrap(),
+            r#"{"name":"T","rules":{},"filter":null}"#
+        );
+        // A list that takes texts is still a list of texts.
+        assert_eq!(
+            with("changes", "ab:x,cd:y").unwrap(),
+            r#"{"name":"T","rules":{},"changes":["ab:x","cd:y"]}"#
+        );
+        for (flag, v, want) in [
+            ("rules", "[]", "--rules takes a JSON object, for example {"),
+            ("rules", "null", "--rules takes a JSON object"),
+            (
+                "paths",
+                "{}",
+                "--paths takes a JSON list of objects, for example [{",
+            ),
+            (
+                "paths",
+                r#"["/health"]"#,
+                "--paths takes a JSON list of objects",
+            ),
+        ] {
+            let m = message(with(flag, v));
+            assert!(m.contains(want), "{m}");
+        }
+        let twice = [
+            ("name".into(), vec!["T".into()]),
+            ("rules".into(), vec!["{}".into(), "{}".into()]),
+        ];
+        assert!(build_request(c, "https://dash.authproxy.app", &twice).is_err());
+    }
+
+    #[test]
+    fn json_mistakes_say_where_they_are() {
+        let all = json_commands();
+        let c = all.iter().find(|c| c.name == "policies create").unwrap();
+        for (v, want) in [
+            // What is left of {"emails":["a"]} when a shell removed the quotes.
+            ("{emails:[a]}", "line 1, column 2, near `emails:[a]}`"),
+            (
+                "{\n  \"emails\": [\"é\",]\n}",
+                "line 2, column 18, near `]`",
+            ),
+            ("{\"a\": 1} x", "line 1, column 10, near `x`"),
+            ("{\"a\": [1, 2", "it ends too early"),
+            ("{\"a", "it ends too early"),
+            ("", "it ends too early"),
+        ] {
+            let m = message(body(c, &[("name", "T"), ("rules", v)]));
+            assert!(m.starts_with("--rules is not valid JSON: "), "{m}");
+            assert!(m.contains(want), "{v:?}: {m}");
+            assert!(m.contains("--rules @file.json"));
+        }
+        let m = message(body(c, &[("name", "T"), ("rules", "{\u{1b}]52;x")]));
+        assert!(!m.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn only_json_flags_read_files() {
+        let all = json_commands();
+        let c = all.iter().find(|c| c.name == "policies create").unwrap();
+        let f = |n: &str| c.flags.iter().find(|f| f.name == n).unwrap();
+        assert_eq!(
+            json_source(f("rules"), "@r.json"),
+            Some(Source::File("r.json"))
+        );
+        assert_eq!(json_source(f("paths"), "-"), Some(Source::Stdin));
+        assert_eq!(json_source(f("rules"), "{}"), None);
+        assert_eq!(json_source(f("emails"), "@acme.com"), None);
+        assert_eq!(json_source(f("name"), "@x"), None);
+        assert_eq!(json_source(f("changes"), "-"), None);
+    }
+
+    #[test]
+    fn a_body_with_several_forms_has_the_flags_of_all() {
+        let all = json_commands();
+        let c = all.iter().find(|c| c.name == "auths update").unwrap();
+        let method = c.flags.iter().find(|f| f.name == "method").unwrap();
+        assert!(method.required);
+        let choices = method.enum_values.clone().unwrap();
+        assert_eq!(choices, ["none", "secret", "exchange"]);
+        let config = c.flags.iter().find(|f| f.name == "config").unwrap();
+        assert!(!config.required);
+        assert_eq!(
+            config.shape.as_ref().unwrap().keys,
+            ["provider", "headerName"]
+        );
+        assert_eq!(
+            body(c, &[("method", "none")]).unwrap(),
+            r#"{"method":"none"}"#
+        );
+        assert_eq!(
+            body(
+                c,
+                &[
+                    ("method", "secret"),
+                    ("rotate", "true"),
+                    ("config", r#"{"headerName":"X-A"}"#)
+                ]
+            )
+            .unwrap(),
+            r#"{"method":"secret","rotate":true,"config":{"headerName":"X-A"}}"#
+        );
+        assert!(body(c, &[("method", "other")]).is_err());
+        assert!(body(c, &[("rotate", "true")]).is_err());
+    }
+
+    #[test]
+    fn examples_come_from_the_document_or_the_schema() {
+        let all = json_commands();
+        let c = all.iter().find(|c| c.name == "policies create").unwrap();
+        let ex = |n: &str| {
+            let f = c.flags.iter().find(|f| f.name == n).unwrap();
+            (f.example.clone().unwrap_or_default(), f.in_example)
+        };
+        assert_eq!(ex("rules"), (r#"{"domains":["acme.com"]}"#.into(), true));
+        assert_eq!(ex("emails"), ("a@x.com,b@x.com".into(), true));
+        assert_eq!(
+            ex("paths"),
+            (r#"[{"path":"…","action":"public"}]"#.into(), false)
+        );
+        assert_eq!(ex("filter"), (r#"{"x":3}"#.into(), false));
+        let changes = c.flags.iter().find(|f| f.name == "changes").unwrap();
+        assert_eq!(
+            changes.description.as_deref(),
+            Some("Written <hash>:<tool>.")
+        );
+    }
+
     #[test]
     fn coerce_integers_and_arrays_and_enums() {
         let int = Flag {
@@ -1041,6 +1490,9 @@ mod tests {
             required: false,
             description: None,
             nullable: false,
+            shape: None,
+            example: None,
+            in_example: false,
             enum_values: None,
         };
         assert_eq!(
@@ -1059,6 +1511,9 @@ mod tests {
             required: false,
             description: None,
             nullable: false,
+            shape: None,
+            example: None,
+            in_example: false,
             enum_values: None,
         };
         let got = coerce_flag(&arr, &["a@x.com,b@x.com".into(), "c@x.com".into()]).unwrap();
@@ -1080,6 +1535,9 @@ mod tests {
             required: false,
             description: None,
             nullable: false,
+            shape: None,
+            example: None,
+            in_example: false,
             enum_values: Some(vec!["allowed".into(), "blocked".into()]),
         };
         assert_eq!(
