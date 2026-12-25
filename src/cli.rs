@@ -659,7 +659,24 @@ fn cmd_dynamic(
         .map_err(|e| AppError::Generic(e.to_string()))?;
 
     if (200..300).contains(&status) {
-        (deps.out)(&output::render(&body, json));
+        let sent: Vec<&str> = command
+            .flags
+            .iter()
+            .filter(|f| f.location == manifest::Location::Body)
+            .filter(|f| values.iter().any(|(name, _)| *name == f.name))
+            .map(|f| f.property.as_str())
+            .collect();
+        let view = output::View {
+            about: &command.about,
+            sent,
+            write: command.method != "GET",
+            width: deps.term.stdout_tty.then_some(deps.term.width),
+        };
+        let rendered = output::render(&body, json, &view);
+        (deps.out)(&rendered.text);
+        if let Some(note) = rendered.note {
+            (deps.err)(&note);
+        }
         return Ok(0);
     }
     Ok(handle_api_error(status, &body, command, deps))
@@ -2201,6 +2218,35 @@ mod tests {
                 ),
                 (0, None)
             );
+        });
+    }
+
+    #[test]
+    fn the_api_document_says_what_an_answer_is_about() {
+        const DOC: &str = r#"{"info":{},"paths":{"/api/c":{"get":{"operationId":"tools_changes","x-output":["changes.hash"]}}}}"#;
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            let answer = r#"{"sites":[{"slug":"s"}],"changes":[{"hash":"abc"}]}"#;
+            let routes = vec![
+                (
+                    "GET https://dash.authproxy.app/api/_manifest",
+                    200,
+                    DOC.to_string(),
+                ),
+                (
+                    "GET https://dash.authproxy.app/api/c",
+                    200,
+                    answer.to_string(),
+                ),
+            ];
+            assert_eq!(run_with(&["tools", "changes"], routes, &c), 0);
+            let out = c.out.borrow().join("\n");
+            assert!(out.contains("abc") && !out.contains("sites"), "{out}");
+            // What is left out is said on stderr, so a pipe gets the answer only.
+            let err = c.err.borrow().join("\n");
+            assert!(err.contains("Not shown: sites (1)"), "{err}");
         });
     }
 

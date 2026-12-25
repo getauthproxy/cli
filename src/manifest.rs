@@ -98,6 +98,8 @@ pub struct Command {
     pub docs_url: Option<String>,
     /// The API wants a body, even an empty one.
     pub needs_body: bool,
+    /// `x-output`: the parts of the answer the command is about, as dotted paths (`output::View`).
+    pub about: Vec<String>,
     pub flags: Vec<Flag>,
 }
 
@@ -679,6 +681,16 @@ pub fn build_commands(doc: &Json) -> Result<Vec<Command>, AppError> {
                     .and_then(|b| b.get("required"))
                     .and_then(Json::as_bool)
                     == Some(true),
+                about: op
+                    .get("x-output")
+                    .and_then(Json::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Json::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 flags,
             });
         }

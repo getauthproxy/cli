@@ -222,6 +222,10 @@ It refreshes the token when needed and never asks a question: without a sign-in 
 run under a lock (`credentials.lock`), so several commands at once never spend the same refresh token
 (AuthProxy revokes the whole sign-in when one is reused).
 
+Without `--json`, an answer is printed for a person: values, tables, and after a change what was changed. A
+one-time credential is always shown. What is left out is named in a note on stderr. This output may change
+between versions: scripts should use `--json`.
+
 Help and other human output is plain text when stdout is not a terminal or `NO_COLOR` is set,
 and wraps to the terminal width (`COLUMNS` overrides it).
 
