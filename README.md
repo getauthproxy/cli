@@ -228,6 +228,8 @@ your `PATH`) until Ctrl-C. The site, its URL and its access log stay after Ctrl-
 | `--org <org>` | The organization (default: your only one; asked in a terminal when you have several) |
 | `--to <url>` | Another local target, such as `https://localhost:8443` |
 | `--rm` | On exit, delete the site this run created (owners and admins), else turn it off |
+| `--mcp` | Share an [MCP server](#share-an-mcp-server) |
+| `--quiet`, `--takeover` | Passed to the connector |
 | `--no-open` | Don't offer to open the URL in your browser once the tunnel is up |
 | `-- <options>` | Passed to the connector unchanged, e.g. `-- --host-header preserve` |
 
@@ -243,6 +245,31 @@ does. With them, the connector runs as a child: Ctrl-C, SIGTERM and SIGHUP to `a
 stops cleanly, and `--rm` runs afterwards (a Ctrl-C during `--rm` stops `authproxy` with status 130). `--rm` deletes only a site this run created; a site that already existed
 is turned off instead. `share list | stop | rm` act only when AuthProxy confirms the list is yours alone. `share` exits with the connector's exit code, or `127` when the connector
 is not installed (the site is shared anyway, and the exact command to run is printed).
+
+#### Share an MCP server
+
+```bash
+authproxy share --mcp -- npx -y @modelcontextprotocol/server-filesystem ~/notes   # a program that speaks stdio
+authproxy share 3000 --mcp                                                        # a server that speaks HTTP
+```
+
+```
+✓ Shared notes-mcp → https://notes-mcp-x7k.on.authproxy.app/mcp
+  Who can sign in: you (sam@example.com)
+  Add this address to Claude, ChatGPT or another MCP client, as a remote server (a custom connector).
+  ⚠ Whoever can sign in can use every tool of this program. It runs as you, on this computer, with your files.
+```
+
+`--mcp` makes a site of type MCP, which MCP clients sign in to with OAuth. The project name is the directory's name plus
+`-mcp`, so a project can share its app too; use `--name` for a second MCP server from the same directory. A share that
+already exists with another type is refused, never changed.
+
+With a program after `--`, the connector starts one per MCP session and stops it with the connector. The program
+comes from your command line only and isn't sent to AuthProxy. It gets your environment, without the `AUTHPROXY_*`
+variables, and can't see who is calling. Limit what it can do with its own options (a directory, read-only…). How
+sessions, crashes and limits work is in the
+[connector's README](https://github.com/getauthproxy/connector#--mcp-an-mcp-server-that-speaks-stdio). An older
+connector is refused before anything is created: `authproxy update` updates both.
 
 ### Tunnels: the connector shortcut
 
