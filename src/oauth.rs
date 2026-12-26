@@ -259,8 +259,8 @@ pub fn refresh_access_token(
             ]),
         )
         .map_err(|e| {
-            // Retrying doesn't fix a refused certificate.
-            if crate::trust::is_untrusted(&e) {
+            // Retrying doesn't fix a refused certificate, nor a proxy that refuses or doesn't answer.
+            if crate::trust::is_untrusted(&e) || crate::proxy::is_proxy_failure(&e) {
                 return AppError::from(e);
             }
             AppError::Transient(format!(
@@ -354,6 +354,20 @@ mod tests {
         };
         assert!(matches!(refresh(true), AppError::Generic(_)));
         assert!(matches!(refresh(false), AppError::Transient(_)));
+    }
+
+    #[test]
+    fn a_proxy_that_refuses_is_not_a_temporary_refresh_failure() {
+        let transport = |_: &HttpRequest| Err(crate::proxy::failure_for_tests());
+        let http = Http {
+            transport: &transport,
+            verbose: false,
+        };
+        let e = refresh_access_token(&http, &env(), "client", "ap_rt_secret").unwrap_err();
+        assert!(
+            matches!(&e, AppError::Generic(m) if !m.contains("Retry")),
+            "it asks to retry, or has another exit code"
+        );
     }
 
     #[test]

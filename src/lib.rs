@@ -17,6 +17,7 @@ pub mod manifest;
 pub mod notice;
 pub mod oauth;
 pub mod output;
+pub mod proxy;
 pub mod session;
 pub mod share;
 pub mod store;
