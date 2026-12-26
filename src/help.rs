@@ -96,7 +96,7 @@ pub const BUILTINS: &[Builtin] = &[
                Serves http://localhost:<port> at a stable https URL that only you can open, plus the people\n\
                and domains you allow. The site is named after this directory and stays after Ctrl-C.\n\
                Needs the connector (authproxy-connector) on your PATH.\n\n\
-               --mcp shares an MCP server, at an address for Claude, ChatGPT and other MCP clients. With a program\n\
+               --mcp shares an MCP server, at an address for remote MCP clients such as Claude Code. With a program\n\
                after `--`, the connector runs it and speaks stdio with it: one per MCP session, as you, with your\n\
                files. Whoever can sign in can use all its tools. With a port, your server speaks HTTP already.\n\n\
                Flags\n  \

@@ -282,7 +282,7 @@ authproxy share 3000 --mcp                                                      
 ```
 ✓ Shared notes-mcp → https://notes-mcp-x7k.on.authproxy.app/mcp
   Who can sign in: you (sam@example.com)
-  Add this address to Claude, ChatGPT or another MCP client, as a remote server (a custom connector).
+  Add this address to your MCP client, as a remote server (some call it a custom connector).
   ⚠ Whoever can sign in can use every tool of this program. It runs as you, on this computer, with your files.
 ```
 

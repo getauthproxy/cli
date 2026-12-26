@@ -520,7 +520,7 @@ fn cmd_share(
             who_line(&owner, body.get("allow"))
         ));
         if what.is_mcp() {
-            (d.out)("  Add this address to Claude, ChatGPT or another MCP client, as a remote server (a custom connector).");
+            (d.out)("  Add this address to your MCP client, as a remote server (some call it a custom connector).");
         }
         match &what {
             What::McpProgram(_) => (d.out)(
