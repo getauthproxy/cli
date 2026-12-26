@@ -640,6 +640,9 @@ fn flag_text(f: &Flag, all: &[Command]) -> String {
             parts.push(format!("One of: {}.", sanitize(&e.join(", "))));
         }
     }
+    if let Some(d) = f.default.as_ref().filter(|_| !f.required) {
+        parts.push(format!("Default: {}.", sanitize(d)));
+    }
     if f.flag_type == FlagType::Array {
         parts.push("Repeat the flag or separate values with commas.".to_string());
     }

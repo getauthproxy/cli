@@ -58,6 +58,8 @@ pub struct Flag {
     pub enum_values: Option<Vec<String>>,
     /// The API takes `null` here: no value at all (no limit, any host, the default…).
     pub nullable: bool,
+    /// What the API takes when the flag is left out, when its document says so (a text, a number, true or false).
+    pub default: Option<String>,
     /// `Json` flags: what the JSON has to be.
     pub shape: Option<JsonShape>,
     /// A value for the help's example, as typed (before quoting): the API document's own, else one made from the schema of
@@ -469,6 +471,15 @@ fn enum_of(schema: &Json) -> Option<Vec<String>> {
     }
 }
 
+/// A schema's `default`, when it is one plain value.
+fn default_of(schema: &Json) -> Option<String> {
+    match schema.get("default")? {
+        Json::Str(s) if !s.is_empty() => Some(s.clone()),
+        v @ (Json::Bool(_) | Json::Num(_)) => Some(v.to_compact()),
+        _ => None,
+    }
+}
+
 fn flag_from_schema(property: &str, schema: &Json, location: Location, required: bool) -> Flag {
     let outer = schema;
     let (schema, nullable) = unwrap_schema(outer);
@@ -488,6 +499,7 @@ fn flag_from_schema(property: &str, schema: &Json, location: Location, required:
         enum_values: None,
         // Only a JSON body can hold a null.
         nullable: nullable && location == Location::Body,
+        default: default_of(outer).or_else(|| default_of(schema)),
         example: shape.is_some().then(|| sample(outer).to_compact()),
         in_example: required,
         shape,
@@ -1510,6 +1522,7 @@ mod tests {
             description: None,
             nullable: false,
             shape: None,
+            default: None,
             example: None,
             in_example: false,
             enum_values: None,
@@ -1531,6 +1544,7 @@ mod tests {
             description: None,
             nullable: false,
             shape: None,
+            default: None,
             example: None,
             in_example: false,
             enum_values: None,
@@ -1555,6 +1569,7 @@ mod tests {
             description: None,
             nullable: false,
             shape: None,
+            default: None,
             example: None,
             in_example: false,
             enum_values: Some(vec!["allowed".into(), "blocked".into()]),

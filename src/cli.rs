@@ -645,6 +645,7 @@ fn cmd_dynamic(
             return Ok(2);
         }
     };
+    refuse_extra_words(command, &path)?;
 
     let mut values = api_flags(flags, command);
     read_json_inputs(command, &mut values, deps)?;
@@ -679,7 +680,26 @@ fn cmd_dynamic(
         }
         return Ok(0);
     }
-    Ok(handle_api_error(status, &body, command, deps))
+    Ok(handle_api_error(status, &body, command, &creds.scope, deps))
+}
+
+/// Words after the command that belong to no flag. `--allowed-providers google github` would have sent `google` alone, and
+/// `--name My app` the name `My`: refused before anything is sent.
+fn refuse_extra_words(command: &Command, path: &[String]) -> Result<(), AppError> {
+    let first_two = path.iter().take(2).cloned().collect::<Vec<_>>().join(" ");
+    let used = if [&command.name, &command.legacy_name].contains(&&first_two) {
+        2
+    } else {
+        1
+    };
+    let Some(word) = path.get(used) else {
+        return Ok(());
+    };
+    Err(AppError::Usage(format!(
+        "\"{}\" belongs to no flag, so nothing was sent. For several values, put commas between them or repeat the flag; \
+         put quotes around a value that has spaces.",
+        sanitize(word)
+    )))
 }
 
 /// Replaces `@file` and `-` by what they name, for the flags that take JSON.
@@ -728,8 +748,14 @@ fn read_json_inputs(
     Ok(())
 }
 
-/// Map an HTTP error to a clear message + exit code (scope/expiry are actionable).
-fn handle_api_error(status: u16, body: &Json, command: &Command, deps: &Deps) -> i32 {
+/// Map an HTTP error to a clear message + exit code (scope/expiry are actionable). `granted`: the scopes of the sign-in used.
+fn handle_api_error(
+    status: u16,
+    body: &Json,
+    command: &Command,
+    granted: &str,
+    deps: &Deps,
+) -> i32 {
     let message = sanitize(
         body.get_str("message")
             .or_else(|| body.get_str("error_description"))
@@ -756,8 +782,11 @@ fn handle_api_error(status: u16, body: &Json, command: &Command, deps: &Deps) ->
             .get_str("error")
             .map(|e| e.contains("scope"))
             .unwrap_or(false);
-        if is_scope || command.scope.as_deref() == Some("dashboard:write") {
-            let scope = command.scope.as_deref().unwrap_or("dashboard:write");
+        let scope = command.scope.as_deref().unwrap_or("dashboard:write");
+        // With the scope, it is the person's role (or a rule of its own): signing in again changes nothing, the API says what.
+        let missing =
+            command.scope.as_deref() == Some("dashboard:write") && !has_scope(granted, scope);
+        if is_scope || missing {
             (deps.err)(&format!(
                 "Permission denied: this command needs the `{scope}` scope."
             ));
@@ -1472,6 +1501,119 @@ mod tests {
             assert!(c.requests.borrow().iter().any(|r| r
                 .url
                 .starts_with("https://dash.authproxy.app/api/acme/sites")));
+        });
+    }
+
+    /// The API document's create command, with a list flag; the request it would make is not mocked, so sending it fails the test.
+    fn create_words(extra: &[&str]) -> (i32, String, usize) {
+        let manifest = r#"{"openapi":"3.1.0","paths":{"/api/{org}/sites":{"post":{"operationId":"sites_create","security":[{"authproxyOAuth":["dashboard:write"]}],
+            "parameters":[{"name":"org","in":"path","required":true,"schema":{"type":"string"}}],
+            "requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"name":{"type":"string"},"allowedProviders":{"type":"array","items":{"type":"string"}}},"required":["name"]}}}}}}}}"#;
+        let c = cap();
+        let argv = [&["sites", "create", "--org", "acme"], extra].concat();
+        let routes = vec![
+            (
+                "GET https://dash.authproxy.app/api/_manifest",
+                200,
+                manifest.to_string(),
+            ),
+            (
+                "POST https://dash.authproxy.app/api/acme/sites",
+                200,
+                "{}".into(),
+            ),
+        ];
+        let code = run_with(&argv, routes, &c);
+        let err = c.err.borrow().join("\n");
+        let posts = c
+            .requests
+            .borrow()
+            .iter()
+            .filter(|r| r.method == "POST")
+            .count();
+        (code, err, posts)
+    }
+
+    #[test]
+    fn a_word_that_belongs_to_no_flag_is_refused_before_anything_is_sent() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            store::save_credentials(
+                &config::EnvName::Prod,
+                store::DEFAULT_PROFILE,
+                &future_creds(),
+            )
+            .unwrap();
+            for (extra, word) in [
+                (
+                    &["--name", "Blog", "--allowed-providers", "google", "github"][..],
+                    "github",
+                ),
+                (&["--name", "My", "app"][..], "app"),
+                (&["blog", "--name", "Blog"][..], "blog"),
+            ] {
+                let (code, err, posts) = create_words(extra);
+                assert_eq!((code, posts), (2, 0), "{extra:?}: {err}");
+                assert!(
+                    err.contains(&format!("\"{word}\" belongs to no flag")),
+                    "{err}"
+                );
+            }
+            for ok in [
+                &["--name", "My app", "--allowed-providers", "google,github"][..],
+                &[
+                    "--name",
+                    "Blog",
+                    "--allowed-providers",
+                    "google",
+                    "--allowed-providers",
+                    "github",
+                ][..],
+            ] {
+                assert_eq!(create_words(ok), (0, String::new(), 1), "{ok:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_write_refused_for_the_role_says_what_the_api_says_not_to_sign_in_again() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            let mut creds = future_creds();
+            creds.scope = "dashboard:read dashboard:write offline_access".into();
+            store::save_credentials(&config::EnvName::Prod, store::DEFAULT_PROFILE, &creds)
+                .unwrap();
+            let c = cap();
+            let code = run_with(
+                &[
+                    "sites",
+                    "create",
+                    "--org",
+                    "acme",
+                    "--name",
+                    "Blog",
+                    "--slug",
+                    "blog",
+                    "--backend-url",
+                    "https://blog.internal",
+                ],
+                vec![
+                    manifest_route(),
+                    (
+                        "POST https://dash.authproxy.app/api/acme/sites",
+                        403,
+                        r#"{"message":"Access denied: requires sites:create permission"}"#.into(),
+                    ),
+                ],
+                &c,
+            );
+            assert_eq!(code, 3);
+            let printed = c.err.borrow().join("\n");
+            assert!(
+                printed.contains("requires sites:create permission"),
+                "{printed}"
+            );
+            assert!(!printed.contains("login"), "{printed}");
         });
     }
 
