@@ -58,7 +58,7 @@ pub struct Flag {
     pub enum_values: Option<Vec<String>>,
     /// The API takes `null` here: no value at all (no limit, any host, the default…).
     pub nullable: bool,
-    /// What the API takes when the flag is left out, when its document says so (a text, a number, true or false).
+    /// What the API takes when the flag is left out, when its document says so (one plain value, or a list of texts).
     pub default: Option<String>,
     /// `Json` flags: what the JSON has to be.
     pub shape: Option<JsonShape>,
@@ -471,11 +471,15 @@ fn enum_of(schema: &Json) -> Option<Vec<String>> {
     }
 }
 
-/// A schema's `default`, when it is one plain value.
+/// A schema's `default`, when it is one plain value or a list of texts, as typed.
 fn default_of(schema: &Json) -> Option<String> {
     match schema.get("default")? {
         Json::Str(s) if !s.is_empty() => Some(s.clone()),
         v @ (Json::Bool(_) | Json::Num(_)) => Some(v.to_compact()),
+        Json::Arr(items) if !items.is_empty() => {
+            let texts: Option<Vec<&str>> = items.iter().map(Json::as_str).collect();
+            texts.map(|t| t.join(","))
+        }
         _ => None,
     }
 }

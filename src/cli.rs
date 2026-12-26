@@ -137,7 +137,7 @@ pub fn run(argv: &[String], deps: &Deps) -> i32 {
             (deps.out)(&version_string());
             Ok(0)
         }
-        _ => cmd_dynamic(&env, positionals, flags, json, &http, deps),
+        _ => cmd_dynamic(&env, &parsed, json, &http, deps),
     };
 
     let code = match result {
@@ -608,13 +608,20 @@ fn split_help(positionals: &[String]) -> (Vec<String>, bool) {
 
 fn cmd_dynamic(
     env: &EnvConfig,
-    positionals: &[String],
-    flags: &Flags,
+    parsed: &args::ParsedArgs,
     json: bool,
     http: &Http,
     deps: &Deps,
 ) -> Result<i32, AppError> {
-    let (path, help_token) = split_help(positionals);
+    let flags = &parsed.flags;
+    // `sites create help` asks for help; `sites create --name Need help` is a value without its quotes.
+    let is_call = flags.names().any(|n| !GLOBAL_FLAGS.contains(&n))
+        && parsed.positionals.iter().take(2).all(|p| p != "help");
+    let (path, help_token) = if is_call {
+        (parsed.positionals.clone(), false)
+    } else {
+        split_help(&parsed.positionals)
+    };
     // A bare group (`authproxy sites`) is a help request too; when the saved manifest knows the
     // group, answer it like `authproxy sites help` (no sign-in needed for help).
     let bare_known_group = path.len() == 1
@@ -645,7 +652,7 @@ fn cmd_dynamic(
             return Ok(2);
         }
     };
-    refuse_extra_words(command, &path)?;
+    refuse_extra_words(command, &path, parsed)?;
 
     let mut values = api_flags(flags, command);
     read_json_inputs(command, &mut values, deps)?;
@@ -685,7 +692,11 @@ fn cmd_dynamic(
 
 /// Words after the command that belong to no flag. `--allowed-providers google github` would have sent `google` alone, and
 /// `--name My app` the name `My`: refused before anything is sent.
-fn refuse_extra_words(command: &Command, path: &[String]) -> Result<(), AppError> {
+fn refuse_extra_words(
+    command: &Command,
+    path: &[String],
+    parsed: &args::ParsedArgs,
+) -> Result<(), AppError> {
     let first_two = path.iter().take(2).cloned().collect::<Vec<_>>().join(" ");
     let used = if [&command.name, &command.legacy_name].contains(&&first_two) {
         2
@@ -695,10 +706,31 @@ fn refuse_extra_words(command: &Command, path: &[String]) -> Result<(), AppError
     let Some(word) = path.get(used) else {
         return Ok(());
     };
+    // A word after a flag may be the rest of a secret: named by its place, never shown.
+    let what = match parsed.follows.get(used).cloned().flatten() {
+        Some(flag) => format!(
+            "A word after --{} belongs to no flag. For several values, put commas between them or repeat the flag; put quotes \
+             around a value that has spaces.",
+            sanitize(&flag)
+        ),
+        None => format!(
+            "\"{}\" belongs to no flag.",
+            sanitize(word).replace(['\n', '\r'], " ")
+        ),
+    };
+    let missing: Vec<String> = command
+        .flags
+        .iter()
+        .filter(|f| f.required && parsed.flags.get(&f.name).is_none())
+        .map(|f| format!("--{}", f.name))
+        .collect();
+    let missing = if missing.is_empty() {
+        String::new()
+    } else {
+        format!(" Missing: {}.", missing.join(", "))
+    };
     Err(AppError::Usage(format!(
-        "\"{}\" belongs to no flag, so nothing was sent. For several values, put commas between them or repeat the flag; \
-         put quotes around a value that has spaces.",
-        sanitize(word)
+        "{what}{missing} Nothing was sent."
     )))
 }
 
@@ -781,7 +813,8 @@ fn handle_api_error(
         let is_scope = body
             .get_str("error")
             .map(|e| e.contains("scope"))
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || message.contains("insufficient_scope");
         let scope = command.scope.as_deref().unwrap_or("dashboard:write");
         // With the scope, it is the person's role (or a rule of its own): signing in again changes nothing, the API says what.
         let missing =
@@ -1544,20 +1577,23 @@ mod tests {
                 &future_creds(),
             )
             .unwrap();
-            for (extra, word) in [
+            for (extra, says) in [
                 (
-                    &["--name", "Blog", "--allowed-providers", "google", "github"][..],
-                    "github",
+                    &["--name", "Blog", "--allowed-providers", "google", "s3cret"][..],
+                    "after --allowed-providers belongs to no flag",
                 ),
-                (&["--name", "My", "app"][..], "app"),
-                (&["blog", "--name", "Blog"][..], "blog"),
+                (&["--name", "My", "app"][..], "after --name belongs"),
+                (
+                    &["--name", "My", "--json", "app"][..],
+                    "after --json belongs",
+                ),
+                (&["--name", "Need", "help"][..], "after --name belongs"),
+                (&["blog"][..], "Missing: --name."),
             ] {
                 let (code, err, posts) = create_words(extra);
                 assert_eq!((code, posts), (2, 0), "{extra:?}: {err}");
-                assert!(
-                    err.contains(&format!("\"{word}\" belongs to no flag")),
-                    "{err}"
-                );
+                assert!(err.contains(says), "{err}");
+                assert!(!err.contains("s3cret"), "{err}");
             }
             for ok in [
                 &["--name", "My app", "--allowed-providers", "google,github"][..],

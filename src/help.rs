@@ -809,6 +809,9 @@ fn flag_json(f: &Flag) -> Json {
     if f.nullable {
         o.push(("nullable".into(), Json::Bool(true)));
     }
+    if let Some(d) = &f.default {
+        o.push(("default".into(), Json::Str(d.clone())));
+    }
     if let Some(d) = &f.description {
         o.push(("description".into(), Json::Str(d.clone())));
     }
