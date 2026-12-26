@@ -90,19 +90,25 @@ pub const BUILTINS: &[Builtin] = &[
         summary: "Share an app on this machine with named people, behind a sign-in",
         section: Section::GetStarted,
         help: "Usage: authproxy share <port> [--allow <emails,@domains>] [flags] [-- <connector options>]\n       \
+               authproxy share --mcp [flags] -- <program> [<args>...]\n       \
+               authproxy share <port> --mcp [flags]\n       \
                authproxy share list | stop <name> | rm <name>\n\n\
                Serves http://localhost:<port> at a stable https URL that only you can open, plus the people\n\
                and domains you allow. The site is named after this directory and stays after Ctrl-C.\n\
                Needs the connector (authproxy-connector) on your PATH.\n\n\
+               --mcp shares an MCP server, at an address for remote MCP clients such as Claude Code. With a program\n\
+               after `--`, the connector runs it and speaks stdio with it: one per MCP session, as you, with your\n\
+               files. Whoever can sign in can use all its tools. With a port, your server speaks HTTP already.\n\n\
                Flags\n  \
                --allow <list>   Emails and @domains to add (comma-separated, repeatable). `*` and public\n                   \
                mail domains (@gmail.com) are refused: name the people.\n  \
                --reset-allow    The list becomes you + this run's --allow.\n  \
-               --name <name>    The project name (default: this directory's name).\n  \
+               --name <name>    The project name (default: this directory's name; with --mcp, plus -mcp).\n  \
                --org <org>      The organization (default: your only one).\n  \
                --to <url>       Another local target, e.g. https://localhost:8443.\n  \
                --rm             On exit, delete the site (owners, admins) or turn it off (members).\n  \
-               --no-open        Don't offer to open the browser.\n\n\
+               --no-open        Don't offer to open the browser.\n  \
+               --quiet, --takeover   Passed to the connector.\n\n\
                authproxy share list         Your shares in the organization.\n\
                authproxy share stop <name>  Turn a share off (nothing is deleted).\n\
                authproxy share rm <name>    Delete it (owners and admins).",

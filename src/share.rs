@@ -6,6 +6,9 @@
 //!   child process, and can open the URL once the tunnel is up.
 //! - Ctrl-C stops the connector; the site, its URL and its access log stay. `--rm` deletes the site afterwards (owners
 //!   and admins), or turns it off for members (deleting needs an owner or admin).
+//! - `authproxy share --mcp -- <program>` shares an MCP server that speaks stdio (the connector runs it), and
+//!   `authproxy share <port> --mcp` one that speaks HTTP. Both make a site of type MCP: MCP clients can't sign in to a
+//!   web site.
 //! - `authproxy share list | stop <name> | rm <name>`.
 //!
 //! **Credentials:** none are passed to the connector. It uses its own login or reads this CLI's session (its README §
@@ -27,6 +30,8 @@ use std::path::{Path, PathBuf};
 pub trait ProcessHost {
     /// The connector program, from absolute `PATH` entries.
     fn find_connector(&self) -> Option<PathBuf>;
+    /// Whether this connector knows `--mcp` (its help says so). An older one doesn't.
+    fn connector_knows_mcp(&self, program: &Path) -> bool;
     /// Hand this process over to the connector (Unix `exec`; Windows: run it and return its exit code), as
     /// `authproxy tunnel` does. Used when nothing has to run after the connector: signals are then the connector's own.
     fn exec(&self, program: &Path, args: &[String]) -> i32;
@@ -69,6 +74,10 @@ const SHARE_FLAGS: &[&str] = &[
     "org",
     "to",
     "rm",
+    "mcp",
+    // Handed to the connector: with `--mcp`, what follows `--` is the program.
+    "quiet",
+    "takeover",
     // `--no-open` arrives as `open=false` (the parser's `--no-X` rule).
     "open",
     // Global flags, read by `cli::run`.
@@ -101,7 +110,9 @@ pub fn run(
     let head: Vec<String> = head
         .iter()
         .map(|a| match a.as_str() {
-            "--rm" | "--reset-allow" | "--open" => format!("{a}=true"),
+            "--rm" | "--reset-allow" | "--open" | "--mcp" | "--quiet" | "--takeover" => {
+                format!("{a}=true")
+            }
             "--no-open" => "--open=false".to_string(),
             _ => a.clone(),
         })
@@ -170,12 +181,44 @@ pub fn allow_entries(flags: &Flags) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What is shared.
+#[derive(Debug, Clone, PartialEq)]
+pub enum What {
+    /// An app at a local address.
+    App(String),
+    /// An MCP server at a local address (`share <port> --mcp`).
+    McpHttp(String),
+    /// A program that speaks MCP on stdin and stdout (`share --mcp -- <program>`), run by the connector.
+    McpProgram(Vec<String>),
+}
+
+impl What {
+    pub fn is_mcp(&self) -> bool {
+        !matches!(self, What::App(_))
+    }
+}
+
+/// The default project name. An MCP server gets its own, so that a project can share its app too.
+pub fn default_name(cwd: Option<String>, mcp: bool) -> String {
+    let name = cwd
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "local-app".to_string());
+    if mcp && !name.trim().to_ascii_lowercase().ends_with("mcp") {
+        format!("{}-mcp", name.trim())
+    } else {
+        name
+    }
+}
+
 /// The `sites_share` request body.
-pub fn share_body(name: &str, target: &str, allow: &[String], reset: bool) -> Json {
-    let mut fields = vec![
-        ("name".to_string(), Json::Str(name.to_string())),
-        ("localUrlHint".to_string(), Json::Str(target.to_string())),
-    ];
+pub fn share_body(name: &str, what: &What, allow: &[String], reset: bool) -> Json {
+    let mut fields = vec![("name".to_string(), Json::Str(name.to_string()))];
+    if let What::App(target) | What::McpHttp(target) = what {
+        fields.push(("localUrlHint".to_string(), Json::Str(target.to_string())));
+    }
+    if what.is_mcp() {
+        fields.push(("siteType".to_string(), Json::Str("mcp".to_string())));
+    }
     if !allow.is_empty() || reset {
         fields.push((
             "allow".to_string(),
@@ -188,24 +231,33 @@ pub fn share_body(name: &str, target: &str, allow: &[String], reset: bool) -> Js
     Json::Obj(fields)
 }
 
-/// The connector's arguments.
+/// The connector's arguments. `options`: its own (`--quiet`, and what followed `--`, except with a program).
 pub fn connector_args(
     env: &EnvConfig,
     org: &str,
     slug: &str,
-    target: &str,
-    passthrough: &[String],
+    what: &What,
+    options: &[String],
 ) -> Vec<String> {
-    let mut a = vec![
-        "run".to_string(),
-        format!("{org}/{slug}"),
-        "--to".to_string(),
-        target.to_string(),
-    ];
+    let mut a = vec!["run".to_string(), format!("{org}/{slug}")];
+    match what {
+        What::App(target) | What::McpHttp(target) => {
+            a.extend(["--to".to_string(), target.to_string()])
+        }
+        What::McpProgram(_) => {}
+    }
+    // With a port too: the connector then keeps callers from telling the server which folders to open.
+    if what.is_mcp() {
+        a.push("--mcp".to_string());
+    }
     if env.name == EnvName::Staging {
         a.push("--staging".to_string());
     }
-    a.extend(passthrough.iter().cloned());
+    a.extend(options.iter().cloned());
+    if let What::McpProgram(program) = what {
+        a.push("--".to_string());
+        a.extend(program.iter().cloned());
+    }
     a
 }
 
@@ -263,6 +315,7 @@ fn api_err(status: u16, body: &Json, what: &str) -> AppError {
                     "name" | "allow" => field.to_string(),
                     "replaceAllow" => "reset-allow".to_string(),
                     "localUrlHint" => "to".to_string(),
+                    "siteType" => "mcp".to_string(),
                     _ => return None,
                 })
             });
@@ -354,7 +407,29 @@ fn cmd_share(
     d: &ShareDeps,
 ) -> Result<i32, AppError> {
     let to = args::flag_value(flags, "to", None);
-    let target = target_for(pos.first().map(String::as_str), to)?;
+    let mut options: Vec<String> = ["quiet", "takeover"]
+        .iter()
+        .filter(|f| args::has_flag(flags, f))
+        .map(|f| format!("--{f}"))
+        .collect();
+    let what = if args::has_flag(flags, "mcp") && pos.is_empty() && to.is_none() {
+        if passthrough.is_empty() {
+            return Err(AppError::Usage(
+                "usage: authproxy share --mcp -- <program> [<args>…], or authproxy share <port> --mcp for an MCP server \
+                 that already speaks HTTP"
+                    .into(),
+            ));
+        }
+        What::McpProgram(passthrough)
+    } else {
+        options.extend(passthrough);
+        let target = target_for(pos.first().map(String::as_str), to)?;
+        if args::has_flag(flags, "mcp") {
+            What::McpHttp(target)
+        } else {
+            What::App(target)
+        }
+    };
     if pos.len() > 1 {
         return Err(AppError::Usage(format!(
             "unexpected argument `{}` (connector options go after `--`)",
@@ -364,19 +439,28 @@ fn cmd_share(
     let allow = allow_entries(flags);
     let reset = args::has_flag(flags, "reset-allow");
     let json = args::has_flag(flags, "json");
+    let connector = d.host.find_connector();
+    // Before anything is created: an older connector can't serve it.
+    if let (true, Some(c)) = (what.is_mcp(), &connector) {
+        if !d.host.connector_knows_mcp(c) {
+            return Err(AppError::Generic(
+                "Your connector is too old for --mcp. Run `authproxy update`, which updates it too, then try again."
+                    .into(),
+            ));
+        }
+    }
     let org = pick_org(env, flags, bearer, http, d)?;
     let name = args::flag_value(flags, "name", None)
         .map(str::to_string)
-        .or_else(|| d.host.cwd_name())
         .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| "local-app".to_string());
+        .unwrap_or_else(|| default_name(d.host.cwd_name(), what.is_mcp()));
 
     let url = format!("{}/api/{}/shares", env.api_base, encode_uri_component(&org));
     let (status, body) = request(
         http,
         &url,
         "POST",
-        Some(&share_body(&name, &target, &allow, reset)),
+        Some(&share_body(&name, &what, &allow, reset)),
         bearer,
     )?;
     if !(200..300).contains(&status) {
@@ -408,6 +492,15 @@ fn cmd_share(
     if slug.is_empty() {
         return Err(AppError::Generic("AuthProxy returned no site.".into()));
     }
+    // An AuthProxy that doesn't know `siteType` ignores it and answers with a web site.
+    if what.is_mcp() && site.and_then(|s| s.get_str("siteType")) != Some("mcp") {
+        return Err(AppError::Generic(format!(
+            "This AuthProxy can't share MCP servers yet: {} is a web site, which MCP clients can't sign in to. Nothing was \
+             started. `authproxy share rm {}` deletes it.",
+            sanitize(&slug),
+            sanitize(&slug)
+        )));
+    }
     let owner = body.get_str("ownerEmail").unwrap_or_default().to_string();
     if json {
         (d.out)(&body.to_compact());
@@ -420,12 +513,24 @@ fn cmd_share(
         (d.out)(&format!(
             "✓ {verb} {} → {}",
             sanitize(&slug),
-            sanitize(&site_url)
+            sanitize(&site_url) + if what.is_mcp() { "/mcp" } else { "" }
         ));
         (d.out)(&format!(
             "  Who can sign in: {}",
             who_line(&owner, body.get("allow"))
         ));
+        if what.is_mcp() {
+            (d.out)("  Add this address to your MCP client, as a remote server (some call it a custom connector).");
+        }
+        match &what {
+            What::McpProgram(_) => (d.out)(
+                "  ⚠ Whoever can sign in can use every tool of this program. It runs as you, on this computer, with your files.",
+            ),
+            What::McpHttp(_) => {
+                (d.out)("  (If your server's own path isn't /mcp, use that one instead.)")
+            }
+            What::App(_) => {}
+        }
         if body.get("enabledAgain").and_then(Json::as_bool) == Some(true) {
             (d.out)("  The site was turned off; it's on again.");
         }
@@ -435,8 +540,8 @@ fn cmd_share(
     }
 
     // The connector.
-    let cargs = connector_args(env, &org, &slug, &target, &passthrough);
-    let Some(connector) = d.host.find_connector() else {
+    let cargs = connector_args(env, &org, &slug, &what, &options);
+    let Some(connector) = connector else {
         (d.err)(&tunnel::install_help());
         (d.err)("");
         (d.err)(&format!(
@@ -452,7 +557,9 @@ fn cmd_share(
     let no_open = flags
         .get("open")
         .is_some_and(|v| v.iter().any(|x| x == "false"));
+    // An MCP site has no page to open.
     let open = !no_open
+        && !what.is_mcp()
         && d.interactive
         && !json
         && safe_site_url(&site_url)
@@ -623,7 +730,7 @@ fn disable(
         return Err(api_err(status, &res, &format!("turning off {slug}")));
     }
     (d.out)(&format!(
-        "Turned off {}: the URL answers \"not found\" until you share it again.",
+        "Turned off {}: nobody can use it until you share it again. (The URL can take a minute to answer \"not found\".)",
         sanitize(slug)
     ));
     Ok(())
@@ -701,7 +808,13 @@ fn cmd_list(
         (d.out)(&format!(
             "{}  {}  {}  {} allow rule{}",
             sanitize(s.get_str("slug").unwrap_or("")),
-            sanitize(s.get_str("url").unwrap_or("")),
+            // The address an MCP client needs, as `share --mcp` prints it.
+            sanitize(s.get_str("url").unwrap_or(""))
+                + if s.get_str("siteType") == Some("mcp") {
+                    "/mcp"
+                } else {
+                    ""
+                },
             status,
             people,
             if people == 1 { "" } else { "s" }
@@ -932,6 +1045,15 @@ impl ProcessHost for SystemHost {
         )
     }
 
+    fn connector_knows_mcp(&self, program: &Path) -> bool {
+        std::process::Command::new(program)
+            .arg("help")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--mcp"))
+    }
+
     fn exec(&self, program: &Path, args: &[String]) -> i32 {
         tunnel::run_connector(program, args, &|m| eprintln!("{m}"))
     }
@@ -1053,6 +1175,16 @@ mod tests {
             assert!(target_for(None, Some(bad)).is_err(), "{bad}");
         }
         assert!(target_for(None, None).is_err());
+    }
+
+    #[test]
+    fn default_names() {
+        let n = |s: &str, mcp| default_name(Some(s.into()), mcp);
+        assert_eq!(n("notes", false), "notes");
+        assert_eq!(n("notes", true), "notes-mcp");
+        assert_eq!(n("notes-MCP", true), "notes-MCP");
+        assert_eq!(n("  ", true), "local-app-mcp");
+        assert_eq!(default_name(None, false), "local-app");
     }
 
     #[test]

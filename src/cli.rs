@@ -1023,6 +1023,7 @@ mod tests {
         pub events: RefCell<Vec<&'static str>>,
         pub cwd: Option<String>,
         pub watch_fails: bool,
+        pub knows_mcp: bool,
     }
 
     impl FakeHost {
@@ -1037,6 +1038,7 @@ mod tests {
                 events: RefCell::new(vec![]),
                 cwd: Some("myapp".into()),
                 watch_fails: false,
+                knows_mcp: true,
             }
         }
     }
@@ -1068,6 +1070,9 @@ mod tests {
             Ok(Box::new(FakeChild {
                 code: self.exit_code,
             }))
+        }
+        fn connector_knows_mcp(&self, _program: &std::path::Path) -> bool {
+            self.knows_mcp
         }
         fn exec(&self, _program: &std::path::Path, args: &[String]) -> i32 {
             self.events.borrow_mut().push("exec");
@@ -2465,6 +2470,95 @@ mod tests {
         });
     }
 
+    fn share_mcp_ok(site_type: &str) -> (&'static str, u16, String) {
+        let body = SHARED
+            .replace("\"slug\":\"myapp\"", "\"slug\":\"myapp-mcp\"")
+            .replace(
+                "\"name\":\"myapp\"",
+                &format!("\"name\":\"myapp-mcp\",\"siteType\":\"{site_type}\""),
+            );
+        ("POST https://dash.authproxy.app/api/acme/shares", 200, body)
+    }
+
+    #[test]
+    fn share_mcp_runs_a_program_through_the_connector() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            let argv = [
+                "share", "--mcp", "--quiet", "--", "npx", "-y", "server", "--allow", "x", "--", "y",
+            ];
+            let code = run_with(&argv, vec![one_org(), share_mcp_ok("mcp")], &c);
+            assert_eq!(code, 0, "{:?}", c.err.borrow());
+            let body = body_of(&c, "/api/acme/shares");
+            assert_eq!(body.get_str("name"), Some("myapp-mcp"));
+            assert_eq!(body.get_str("siteType"), Some("mcp"));
+            // Nothing about the program leaves this computer, and its arguments are never ours.
+            assert!(body.get("localUrlHint").is_none() && body.get("allow").is_none());
+            assert_eq!(
+                c.host.started.borrow()[0].join(" "),
+                "run acme/myapp-mcp --mcp --quiet -- npx -y server --allow x -- y"
+            );
+            let printed = c.out.borrow().join("\n");
+            assert!(printed.contains("https://myapp-x7k.on.authproxy.app/mcp"));
+            assert!(printed.contains("every tool of this program"));
+            assert!(c.prompts.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn share_mcp_with_a_port_is_an_mcp_site_and_keeps_connector_options() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            c.term.set(Term {
+                interactive: true,
+                ..c.term.get()
+            });
+            let argv = ["share", "--mcp", "3000", "--", "--host-header", "preserve"];
+            let code = run_with(&argv, vec![one_org(), share_mcp_ok("mcp")], &c);
+            assert_eq!(code, 0, "{:?}", c.err.borrow());
+            let body = body_of(&c, "/api/acme/shares");
+            assert_eq!(body.get_str("siteType"), Some("mcp"));
+            assert_eq!(body.get_str("localUrlHint"), Some("http://localhost:3000"));
+            assert_eq!(
+                c.host.started.borrow()[0].join(" "),
+                "run acme/myapp-mcp --to http://localhost:3000 --mcp --host-header preserve"
+            );
+            // In a terminal too: an MCP site has no page to open.
+            assert!(c.prompts.borrow().is_empty() && c.host.opened.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn share_mcp_refuses_an_old_connector_before_creating_anything_and_an_old_dashboard() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let mut c = cap();
+            c.host.knows_mcp = false;
+            let argv = ["share", "--mcp", "--", "npx", "server"];
+            assert_eq!(run_with(&argv, vec![], &c), 1);
+            assert!(c.requests.borrow().is_empty(), "nothing was created");
+            assert!(c.err.borrow().join("\n").contains("authproxy update"));
+
+            let c = cap();
+            let code = run_with(&argv, vec![one_org(), share_mcp_ok("web")], &c);
+            assert_eq!(code, 1);
+            assert!(c.host.started.borrow().is_empty(), "nothing was started");
+            assert!(c.err.borrow().join("\n").contains("share rm myapp-mcp"));
+
+            // No program, and an app without --mcp stays as it was.
+            let c = cap();
+            assert_eq!(run_with(&["share", "--mcp"], vec![], &c), 2);
+            let c = cap();
+            run_with(&["share", "3000"], vec![one_org(), share_ok()], &c);
+            assert!(body_of(&c, "/api/acme/shares").get("siteType").is_none());
+        });
+    }
+
     #[test]
     fn share_passes_options_after_double_dash_and_staging_to_the_connector() {
         let _g = env_lock();
@@ -2754,6 +2848,32 @@ mod tests {
     }
 
     #[test]
+    fn share_mcp_names_its_flag_when_the_type_is_refused() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            signed_in();
+            let c = cap();
+            let refusal = r#"{"error":"validation_error","message":"Request body failed validation.","issues":[{"path":"siteType","message":"Not available here"}]}"#;
+            let code = run_with(
+                &["share", "--mcp", "--", "npx", "server"],
+                vec![
+                    one_org(),
+                    (
+                        "POST https://dash.authproxy.app/api/acme/shares",
+                        400,
+                        refusal.into(),
+                    ),
+                ],
+                &c,
+            );
+            assert_eq!(code, 1);
+            let err = c.err.borrow().join("\n");
+            assert!(err.contains("--mcp: Not available here"), "{err}");
+            assert!(c.host.started.borrow().is_empty());
+        });
+    }
+
+    #[test]
     fn share_against_a_dashboard_without_it_says_so() {
         let _g = env_lock();
         with_temp_config_dir(|_| {
@@ -2843,7 +2963,7 @@ mod tests {
         });
     }
 
-    const MY_SITES: &str = r#"{"filters":{"mine":true},"sites":[{"slug":"myapp","name":"myapp","url":"https://myapp-x7k.on.authproxy.app","enabled":true,"allowedEmails":["me@x.com","a@b.com"],"allowedDomains":[],"tunnel":{"status":"connected"}},{"slug":"blog","name":"Blog","url":"https://blog-x7k.on.authproxy.app","enabled":true,"allowedEmails":[],"allowedDomains":[],"tunnel":null}]}"#;
+    const MY_SITES: &str = r#"{"filters":{"mine":true},"sites":[{"slug":"myapp","name":"myapp","url":"https://myapp-x7k.on.authproxy.app","enabled":true,"allowedEmails":["me@x.com","a@b.com"],"allowedDomains":[],"tunnel":{"status":"connected"}},{"slug":"notes-mcp","name":"notes-mcp","siteType":"mcp","url":"https://notes-mcp-x7k.on.authproxy.app","enabled":true,"allowedEmails":["me@x.com"],"allowedDomains":[],"tunnel":{"status":"offline"}},{"slug":"blog","name":"Blog","url":"https://blog-x7k.on.authproxy.app","enabled":true,"allowedEmails":[],"allowedDomains":[],"tunnel":null}]}"#;
 
     #[test]
     fn share_list_shows_only_my_tunnel_sites() {
@@ -2873,6 +2993,9 @@ mod tests {
             assert!(
                 out.contains("myapp  https://myapp-x7k.on.authproxy.app  connected  2 allow rules")
             );
+            assert!(out.contains(
+                "notes-mcp  https://notes-mcp-x7k.on.authproxy.app/mcp  offline  1 allow rule"
+            ));
             assert!(!out.contains("blog"));
         });
     }
