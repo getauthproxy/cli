@@ -2525,7 +2525,7 @@ mod tests {
             assert_eq!(body.get_str("localUrlHint"), Some("http://localhost:3000"));
             assert_eq!(
                 c.host.started.borrow()[0].join(" "),
-                "run acme/myapp-mcp --to http://localhost:3000 --host-header preserve"
+                "run acme/myapp-mcp --to http://localhost:3000 --mcp --host-header preserve"
             );
             // In a terminal too: an MCP site has no page to open.
             assert!(c.prompts.borrow().is_empty() && c.host.opened.borrow().is_empty());

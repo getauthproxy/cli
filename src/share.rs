@@ -244,7 +244,11 @@ pub fn connector_args(
         What::App(target) | What::McpHttp(target) => {
             a.extend(["--to".to_string(), target.to_string()])
         }
-        What::McpProgram(_) => a.push("--mcp".to_string()),
+        What::McpProgram(_) => {}
+    }
+    // With a port too: the connector then keeps callers from telling the server which folders to open.
+    if what.is_mcp() {
+        a.push("--mcp".to_string());
     }
     if env.name == EnvName::Staging {
         a.push("--staging".to_string());
@@ -437,7 +441,7 @@ fn cmd_share(
     let json = args::has_flag(flags, "json");
     let connector = d.host.find_connector();
     // Before anything is created: an older connector can't serve it.
-    if let (What::McpProgram(_), Some(c)) = (&what, &connector) {
+    if let (true, Some(c)) = (what.is_mcp(), &connector) {
         if !d.host.connector_knows_mcp(c) {
             return Err(AppError::Generic(
                 "Your connector is too old for --mcp. Run `authproxy update`, which updates it too, then try again."
