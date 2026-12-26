@@ -730,7 +730,7 @@ fn disable(
         return Err(api_err(status, &res, &format!("turning off {slug}")));
     }
     (d.out)(&format!(
-        "Turned off {}: the URL answers \"not found\" until you share it again.",
+        "Turned off {}: nobody can use it until you share it again. (The URL can take a minute to answer \"not found\".)",
         sanitize(slug)
     ));
     Ok(())
@@ -808,7 +808,13 @@ fn cmd_list(
         (d.out)(&format!(
             "{}  {}  {}  {} allow rule{}",
             sanitize(s.get_str("slug").unwrap_or("")),
-            sanitize(s.get_str("url").unwrap_or("")),
+            // The address an MCP client needs, as `share --mcp` prints it.
+            sanitize(s.get_str("url").unwrap_or(""))
+                + if s.get_str("siteType") == Some("mcp") {
+                    "/mcp"
+                } else {
+                    ""
+                },
             status,
             people,
             if people == 1 { "" } else { "s" }

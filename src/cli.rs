@@ -2963,7 +2963,7 @@ mod tests {
         });
     }
 
-    const MY_SITES: &str = r#"{"filters":{"mine":true},"sites":[{"slug":"myapp","name":"myapp","url":"https://myapp-x7k.on.authproxy.app","enabled":true,"allowedEmails":["me@x.com","a@b.com"],"allowedDomains":[],"tunnel":{"status":"connected"}},{"slug":"blog","name":"Blog","url":"https://blog-x7k.on.authproxy.app","enabled":true,"allowedEmails":[],"allowedDomains":[],"tunnel":null}]}"#;
+    const MY_SITES: &str = r#"{"filters":{"mine":true},"sites":[{"slug":"myapp","name":"myapp","url":"https://myapp-x7k.on.authproxy.app","enabled":true,"allowedEmails":["me@x.com","a@b.com"],"allowedDomains":[],"tunnel":{"status":"connected"}},{"slug":"notes-mcp","name":"notes-mcp","siteType":"mcp","url":"https://notes-mcp-x7k.on.authproxy.app","enabled":true,"allowedEmails":["me@x.com"],"allowedDomains":[],"tunnel":{"status":"offline"}},{"slug":"blog","name":"Blog","url":"https://blog-x7k.on.authproxy.app","enabled":true,"allowedEmails":[],"allowedDomains":[],"tunnel":null}]}"#;
 
     #[test]
     fn share_list_shows_only_my_tunnel_sites() {
@@ -2993,6 +2993,9 @@ mod tests {
             assert!(
                 out.contains("myapp  https://myapp-x7k.on.authproxy.app  connected  2 allow rules")
             );
+            assert!(out.contains(
+                "notes-mcp  https://notes-mcp-x7k.on.authproxy.app/mcp  offline  1 allow rule"
+            ));
             assert!(!out.contains("blog"));
         });
     }
