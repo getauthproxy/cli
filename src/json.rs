@@ -199,15 +199,20 @@ fn write_json_string(out: &mut String, s: &str) {
 /// only need success/failure, never a parse-position diagnostic).
 #[allow(clippy::result_unit_err)]
 pub fn parse(input: &str) -> Result<Json, ()> {
+    parse_or_position(input).map_err(|_| ())
+}
+
+/// [`parse`], for a document a person wrote: the byte where it stops making sense (its length: it ends too early).
+pub fn parse_or_position(input: &str) -> Result<Json, usize> {
     let mut p = Parser {
         b: input.as_bytes(),
         i: 0,
     };
     p.skip_ws();
-    let v = p.parse_value()?;
+    let v = p.parse_value().map_err(|()| p.i.min(input.len()))?;
     p.skip_ws();
     if p.i != p.b.len() {
-        return Err(());
+        return Err(p.i);
     }
     Ok(v)
 }
@@ -362,32 +367,14 @@ impl<'a> Parser<'a> {
                 // A raw control char inside a string is technically invalid JSON,
                 // but we accept it (lenient) since callers sanitize on output.
                 _ => {
-                    // Re-decode this byte as part of a UTF-8 sequence.
-                    self.i -= 1;
-                    let ch = self.next_utf8_char()?;
-                    out.push(ch);
+                    // Everything up to the next quote or escape, at once. Both are ASCII, so the run is whole
+                    // characters. (One character at a time re-checked the rest of the document each time.)
+                    let start = self.i - 1;
+                    while self.peek().is_some_and(|b| b != b'"' && b != b'\\') {
+                        self.i += 1;
+                    }
+                    out.push_str(std::str::from_utf8(&self.b[start..self.i]).map_err(|_| ())?);
                 }
-            }
-        }
-    }
-
-    fn next_utf8_char(&mut self) -> Result<char, ()> {
-        let rest = &self.b[self.i..];
-        let s = std::str::from_utf8(rest).map_err(|e| {
-            // Decode up to the first invalid byte.
-            let _ = e;
-        });
-        match s {
-            Ok(valid) => {
-                let ch = valid.chars().next().ok_or(())?;
-                self.i += ch.len_utf8();
-                Ok(ch)
-            }
-            Err(_) => {
-                // Fall back: take one byte lossily.
-                let b = self.b[self.i];
-                self.i += 1;
-                Ok(b as char)
             }
         }
     }
@@ -481,6 +468,24 @@ pub fn num_from_f64(n: f64) -> Json {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_document_is_read_in_linear_time() {
+        // 4 MB in many strings. Quadratic, this took minutes; it takes milliseconds.
+        let item = r#""é✓ some text \u00e9 \"quoted\" and more text to read""#;
+        let n = 80_000;
+        let doc = format!("[{}]", vec![item; n].join(","));
+        let started = std::time::Instant::now();
+        let v = parse(&doc).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let items = v.as_array().unwrap();
+        assert_eq!(items.len(), n);
+        assert_eq!(
+            items[n - 1].as_str(),
+            Some("é✓ some text é \"quoted\" and more text to read")
+        );
+        assert!(parse("\"é").is_err() && parse("\"").is_err());
+    }
 
     #[test]
     fn round_trips_scalars_and_containers() {

@@ -69,7 +69,8 @@ pub fn parse_args(argv: &[String]) -> ParsedArgs {
                 continue;
             }
             match argv.get(i + 1) {
-                Some(next) if !next.starts_with('-') => {
+                // `-` alone is a value: standard input.
+                Some(next) if !next.starts_with('-') || next == "-" => {
                     flags.add(name, next.clone());
                     i += 2;
                 }
@@ -116,6 +117,15 @@ pub fn flag_value<'a>(flags: &'a Flags, name: &str, dflt: Option<&'a str>) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lone_dash_is_a_value() {
+        let p = parse_args(&["x", "--rules", "-", "--json", "--name", "-a"].map(String::from));
+        assert_eq!(p.flags.get("rules"), Some(&vec!["-".to_string()]));
+        assert!(has_flag(&p.flags, "json"));
+        assert_eq!(p.flags.get("name"), Some(&vec!["true".to_string()]));
+        assert_eq!(p.positionals, ["x"]);
+    }
 
     fn argv(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()

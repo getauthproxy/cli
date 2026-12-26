@@ -149,6 +149,28 @@ authproxy sites help                 # the commands of one group (or: authproxy 
 authproxy sites create --help        # one command: description, flags, an example
 ```
 
+**Emptying a field.** An empty value empties it: `--description ""` for a text, `--emails ""` for a list. To remove a value
+altogether (no limit, any host, the default), use `null`. The help shows which flags take it:
+
+```bash
+authproxy rate-limit-policies update --org acme --policy team --requests-per-hour null
+```
+
+For a number, `""` does the same. For a text or a list, empty and `null` can mean different things: the flag's description says so.
+
+**Objects.** A flag whose help says `<json>` takes JSON: the text itself, `@file.json` to read a file, or `-` for standard
+input. The help lists the keys and shows an example.
+
+```bash
+authproxy access-policies create --org acme --name Team --rules '{"domains":["acme.com"]}'
+authproxy sites update-path-rules --org acme --slug blog --rules @path-rules.json
+```
+
+PowerShell and `cmd.exe` treat quotes differently: a file is the simplest there. `@file` is read only for these flags, and only
+from your command line.
+
+When the API refuses a request, the error names each flag and the reason.
+
 `authproxy help --all` lists every command on one line each, and `authproxy help --json` prints
 every command with its flags as JSON, for scripts and agents. A mistyped name gets a "did you
 mean" suggestion.
@@ -200,6 +222,10 @@ It refreshes the token when needed and never asks a question: without a sign-in 
 run under a lock (`credentials.lock`), so several commands at once never spend the same refresh token
 (AuthProxy revokes the whole sign-in when one is reused).
 
+Without `--json`, an answer is printed for a person: values, tables, and after a change what was changed. A
+one-time credential is always shown. What is left out is named in a note on stderr. This output may change
+between versions: scripts should use `--json`.
+
 Help and other human output is plain text when stdout is not a terminal or `NO_COLOR` is set,
 and wraps to the terminal width (`COLUMNS` overrides it).
 
@@ -228,6 +254,8 @@ your `PATH`) until Ctrl-C. The site, its URL and its access log stay after Ctrl-
 | `--org <org>` | The organization (default: your only one; asked in a terminal when you have several) |
 | `--to <url>` | Another local target, such as `https://localhost:8443` |
 | `--rm` | On exit, delete the site this run created (owners and admins), else turn it off |
+| `--mcp` | Share an [MCP server](#share-an-mcp-server) |
+| `--quiet`, `--takeover` | Passed to the connector |
 | `--no-open` | Don't offer to open the URL in your browser once the tunnel is up |
 | `-- <options>` | Passed to the connector unchanged, e.g. `-- --host-header preserve` |
 
@@ -243,6 +271,31 @@ does. With them, the connector runs as a child: Ctrl-C, SIGTERM and SIGHUP to `a
 stops cleanly, and `--rm` runs afterwards (a Ctrl-C during `--rm` stops `authproxy` with status 130). `--rm` deletes only a site this run created; a site that already existed
 is turned off instead. `share list | stop | rm` act only when AuthProxy confirms the list is yours alone. `share` exits with the connector's exit code, or `127` when the connector
 is not installed (the site is shared anyway, and the exact command to run is printed).
+
+#### Share an MCP server
+
+```bash
+authproxy share --mcp -- npx -y @modelcontextprotocol/server-filesystem ~/notes   # a program that speaks stdio
+authproxy share 3000 --mcp                                                        # a server that speaks HTTP
+```
+
+```
+✓ Shared notes-mcp → https://notes-mcp-x7k.on.authproxy.app/mcp
+  Who can sign in: you (sam@example.com)
+  Add this address to your MCP client, as a remote server (some call it a custom connector).
+  ⚠ Whoever can sign in can use every tool of this program. It runs as you, on this computer, with your files.
+```
+
+`--mcp` makes a site of type MCP, which MCP clients sign in to with OAuth. The project name is the directory's name plus
+`-mcp`, so a project can share its app too; use `--name` for a second MCP server from the same directory. A share that
+already exists with another type is refused, never changed.
+
+With a program after `--`, the connector starts one per MCP session and stops it with the connector. The program
+comes from your command line only and isn't sent to AuthProxy. It gets your environment, without the `AUTHPROXY_*`
+variables, and can't see who is calling. Limit what it can do with its own options (a directory, read-only…). How
+sessions, crashes and limits work is in the
+[connector's README](https://github.com/getauthproxy/connector#--mcp-an-mcp-server-that-speaks-stdio). An older
+connector is refused before anything is created: `authproxy update` updates both.
 
 ### Tunnels: the connector shortcut
 

@@ -66,9 +66,31 @@ fn main() {
         term: Term::detect(no_input),
         host: &authproxy::share::SystemHost,
         env: &|k: &str| std::env::var(k).ok(),
+        read_input: &read_input,
     };
 
     std::process::exit(run(&argv, &deps));
+}
+
+/// A file or stdin named by a flag. Bounded, so that a wrong path (`@/dev/zero`) ends.
+fn read_input(source: &authproxy::manifest::Source) -> std::io::Result<Vec<u8>> {
+    use authproxy::manifest::Source;
+    use std::io::Read;
+    const MAX: u64 = 10 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    match source {
+        Source::File(path) => std::fs::File::open(path)?
+            .take(MAX + 1)
+            .read_to_end(&mut bytes)?,
+        Source::Stdin => std::io::stdin()
+            .lock()
+            .take(MAX + 1)
+            .read_to_end(&mut bytes)?,
+    };
+    if bytes.len() as u64 > MAX {
+        return Err(std::io::Error::other("it is larger than 10 MB"));
+    }
+    Ok(bytes)
 }
 
 fn run_update(args: &[String], current_exe: Option<std::path::PathBuf>) -> i32 {
