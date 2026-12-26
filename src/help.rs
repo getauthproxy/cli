@@ -640,6 +640,9 @@ fn flag_text(f: &Flag, all: &[Command]) -> String {
             parts.push(format!("One of: {}.", sanitize(&e.join(", "))));
         }
     }
+    if let Some(d) = f.default.as_ref().filter(|_| !f.required) {
+        parts.push(format!("Default: {}.", sanitize(d)));
+    }
     if f.flag_type == FlagType::Array {
         parts.push("Repeat the flag or separate values with commas.".to_string());
     }
@@ -805,6 +808,9 @@ fn flag_json(f: &Flag) -> Json {
     }
     if f.nullable {
         o.push(("nullable".into(), Json::Bool(true)));
+    }
+    if let Some(d) = &f.default {
+        o.push(("default".into(), Json::Str(d.clone())));
     }
     if let Some(d) = &f.description {
         o.push(("description".into(), Json::Str(d.clone())));

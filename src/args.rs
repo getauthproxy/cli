@@ -10,8 +10,13 @@
 #[derive(Debug, Default)]
 pub struct ParsedArgs {
     pub positionals: Vec<String>,
+    /// For each positional, the flag it follows (`github` in `--providers google github` follows `providers`).
+    pub follows: Vec<Option<String>>,
     pub flags: Flags,
 }
+
+/// Switches: the word after one is not its value, unless it is `true` or `false` (`--json sites list`).
+const SWITCHES: &[&str] = &["json", "verbose", "staging", "prod", "help", "version"];
 
 /// Order-preserving multimap of flag name → occurrences.
 #[derive(Debug, Default, Clone)]
@@ -45,6 +50,8 @@ impl Flags {
 
 pub fn parse_args(argv: &[String]) -> ParsedArgs {
     let mut positionals = Vec::new();
+    let mut follows = Vec::new();
+    let mut last_flag: Option<String> = None;
     let mut flags = Flags::default();
     let mut positionals_done = false;
 
@@ -58,11 +65,13 @@ pub fn parse_args(argv: &[String]) -> ParsedArgs {
         }
         if !positionals_done && tok.starts_with("--") {
             if let Some(eq) = tok.find('=') {
+                last_flag = Some(tok[2..eq].to_string());
                 flags.add(&tok[2..eq], tok[eq + 1..].to_string());
                 i += 1;
                 continue;
             }
             let name = &tok[2..];
+            last_flag = Some(name.to_string());
             if let Some(stripped) = name.strip_prefix("no-") {
                 flags.add(stripped, "false".to_string());
                 i += 1;
@@ -70,7 +79,11 @@ pub fn parse_args(argv: &[String]) -> ParsedArgs {
             }
             match argv.get(i + 1) {
                 // `-` alone is a value: standard input.
-                Some(next) if !next.starts_with('-') || next == "-" => {
+                Some(next)
+                    if (!next.starts_with('-') || next == "-")
+                        && (!SWITCHES.contains(&name)
+                            || matches!(next.as_str(), "true" | "false")) =>
+                {
                     flags.add(name, next.clone());
                     i += 2;
                 }
@@ -92,10 +105,15 @@ pub fn parse_args(argv: &[String]) -> ParsedArgs {
             continue;
         }
         positionals.push(tok.clone());
+        follows.push(last_flag.clone());
         i += 1;
     }
 
-    ParsedArgs { positionals, flags }
+    ParsedArgs {
+        positionals,
+        follows,
+        flags,
+    }
 }
 
 /// True if the flag is present with any truthy (non-`"false"`) occurrence.
@@ -129,6 +147,15 @@ mod tests {
 
     fn argv(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_switch_takes_no_word() {
+        let p = parse_args(&argv(&["--json", "sites", "list", "--verbose", "false"]));
+        assert_eq!(p.positionals, ["sites", "list"]);
+        assert!(has_flag(&p.flags, "json") && !has_flag(&p.flags, "verbose"));
+        let p = parse_args(&argv(&["a", "--names", "x", "y"]));
+        assert_eq!(p.follows, [None, Some("names".to_string())]);
     }
 
     #[test]
