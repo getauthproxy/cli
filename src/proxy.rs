@@ -484,10 +484,11 @@ mod tests {
     // Made up, and joined at run time so that no literal URL holds credentials.
     const USER: &str = "jo";
     const PASSWORD: &str = "p@ss:w%rd";
-    const ENCODED: &str = "p%40ss%3Aw%25rd";
+    /// The two as they stand in a URL.
+    const USERINFO: &str = "jo:p%40ss%3Aw%25rd";
 
-    fn with_credentials(password: &str, at: &str) -> String {
-        ["http://", USER, ":", password, "@", at].concat()
+    fn url(userinfo: &str, at: &str) -> String {
+        ["http://", userinfo, "@", at].concat()
     }
 
     fn settings_of(pairs: &[(&str, &str)]) -> Settings {
@@ -519,10 +520,7 @@ mod tests {
             "Basic {}",
             base64(format!("{USER}:{PASSWORD}").as_bytes())
         ));
-        assert_eq!(
-            parsed(&with_credentials(ENCODED, "p:1")),
-            Ok(("p".into(), 1, auth))
-        );
+        assert_eq!(parsed(&url(USERINFO, "p:1")), Ok(("p".into(), 1, auth)));
         let user_only = Some(format!("Basic {}", base64(b"jo:")));
         assert_eq!(parsed("jo@p:1"), Ok(("p".into(), 1, user_only)));
     }
@@ -548,9 +546,11 @@ mod tests {
         ] {
             assert!(parsed(bad).is_err(), "{bad:?}");
         }
-        for password in ["%", "%4", "%zz", "%+1", "a/b"] {
-            let value = with_credentials(password, "p:1");
-            assert!(parsed(&value).is_err(), "{password}");
+        for (i, userinfo) in ["jo:%", "jo:%4", "jo:%zz", "jo:%+1", "jo:a/b"]
+            .iter()
+            .enumerate()
+        {
+            assert!(parsed(&url(userinfo, "p:1")).is_err(), "case {i}");
         }
         assert!(parsed("a%3Ab@p:1").is_err());
     }
@@ -665,11 +665,7 @@ mod tests {
             sock.write_all(answer).unwrap();
             got
         });
-        let value = if credentials {
-            with_credentials(ENCODED, &at)
-        } else {
-            at
-        };
+        let value = if credentials { url(USERINFO, &at) } else { at };
         let settings = settings_of(&[("HTTPS_PROXY", &value)]);
         assert!(settings.warning().is_none());
         let result = settings.open("a.example", 443, Duration::from_secs(5), &|h, p| {
@@ -683,7 +679,7 @@ mod tests {
         assert!(e.starts_with("the proxy 127.0.0.1:"), "{e}");
         assert!(e.contains("HTTPS_PROXY"), "{e}");
         let secret = base64(format!("{USER}:{PASSWORD}").as_bytes());
-        for hidden in [PASSWORD, ENCODED, &secret] {
+        for hidden in [PASSWORD, &USERINFO[3..], &secret] {
             assert!(!e.contains(hidden), "{e}");
         }
         e
@@ -858,7 +854,7 @@ mod tests {
 
     #[test]
     fn an_ignored_setting_is_named_at_start_and_in_the_error() {
-        let secret = with_credentials(PASSWORD, "p:1/x");
+        let secret = url(&format!("{USER}:{PASSWORD}"), "p:1/x");
         let settings = settings_of(&[("ALL_PROXY", &secret)]);
         let down = |_: &str, _: u16| Err(io::Error::from(io::ErrorKind::TimedOut));
         let e = settings

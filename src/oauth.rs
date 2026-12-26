@@ -366,7 +366,7 @@ mod tests {
         let e = refresh_access_token(&http, &env(), "client", "ap_rt_secret").unwrap_err();
         assert!(
             matches!(&e, AppError::Generic(m) if !m.contains("Retry")),
-            "{e}"
+            "it asks to retry, or has another exit code"
         );
     }
 
