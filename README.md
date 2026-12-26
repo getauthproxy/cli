@@ -345,9 +345,15 @@ HTTPS_PROXY=http://proxy.example.com:3128 authproxy login
 - `NO_PROXY` (or `no_proxy`, read first) lists the hosts to reach directly, separated by commas or spaces. A name covers its subdomains, `name:port`
   that port only, and `*` everything. Address ranges (`10.0.0.0/8`) are not supported.
 - `localhost` and loopback addresses never go through the proxy.
+- `HTTP_PROXY` isn't read, because everything `authproxy` connects to is HTTPS, and neither are the proxy settings of Windows or macOS.
+- `authproxy share` and `authproxy tunnel` also need the connector to use the proxy: `authproxy-connector` 0.5.0 or later does, with the same variables.
+
+> **If you already have one of these variables set:** versions up to 0.9.0 ignored it and connected directly. If `authproxy` can't connect any more
+> and this computer doesn't need the proxy, unset the variable, or set `NO_PROXY=authproxy.app,github.com,githubusercontent.com`.
 
 The proxy learns which host `authproxy` connects to, and its version (`User-Agent: authproxy-cli/<version>`). TLS runs end to
-end through it, so it can't read the traffic, unless it also inspects HTTPS:
+end through it, so it can't read the traffic. The exception is a proxy that inspects HTTPS and whose CA this computer trusts: it can read
+everything, your AuthProxy tokens included.
 
 ### Networks that inspect HTTPS (company proxies)
 

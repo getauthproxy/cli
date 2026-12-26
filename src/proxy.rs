@@ -6,7 +6,6 @@
 //! the variable, and connects directly.
 
 use crate::config;
-use crate::output::sanitize;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, TcpStream};
@@ -17,6 +16,31 @@ const PROXY_VARS: [&str; 4] = ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_P
 const NO_PROXY_VARS: [&str; 2] = ["no_proxy", "NO_PROXY"];
 /// The most an answer to `CONNECT` may hold before its blank line.
 const MAX_ANSWER: usize = 16 * 1024;
+
+/// The hosts of the CLI and of `authproxy update`, for `NO_PROXY`.
+const OUR_HOSTS: &str = "authproxy.app,github.com,githubusercontent.com";
+
+/// A failure of the proxy itself, never of the host behind it.
+#[derive(Debug)]
+struct ProxyFailure(String);
+
+impl std::fmt::Display for ProxyFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProxyFailure {}
+
+/// True when the proxy failed in a way that trying again doesn't fix: it can't be reached, doesn't answer, or refuses.
+pub fn is_proxy_failure(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<ProxyFailure>())
+}
+
+#[cfg(test)]
+pub fn failure_for_tests() -> io::Error {
+    io::Error::other(ProxyFailure("the proxy p:1 (HTTPS_PROXY) refused".into()))
+}
 
 type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
@@ -283,10 +307,19 @@ impl Proxy {
         }
     }
 
+    fn message(&self, what: &str) -> String {
+        format!("the proxy {} ({}) {what}", self.address(), self.var)
+    }
+
     fn error(&self, kind: io::ErrorKind, what: &str) -> io::Error {
-        io::Error::new(
-            kind,
-            format!("the proxy {} ({}) {what}", self.address(), self.var),
+        io::Error::new(kind, ProxyFailure(self.message(what)))
+    }
+
+    /// For somebody whose computer never needed the proxy: the variable may be old, or meant for another program.
+    fn way_around(&self) -> String {
+        format!(
+            "If this computer can connect without the proxy, unset {}, or add {OUR_HOSTS} to NO_PROXY.",
+            self.var
         )
     }
 
@@ -305,8 +338,10 @@ impl Proxy {
             ));
         }
         let target = format!("{host}:{port}");
-        let mut sock = connect(&self.host, self.port)
-            .map_err(|e| self.error(e.kind(), &format!("can't be reached: {e}")))?;
+        let mut sock = connect(&self.host, self.port).map_err(|e| {
+            let what = format!("can't be reached: {e}. {}", self.way_around());
+            self.error(e.kind(), &what)
+        })?;
         let mut request = format!(
             "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nUser-Agent: {}\r\n",
             config::product_token()
@@ -325,7 +360,7 @@ impl Proxy {
                     }
                     _ => format!("did not answer correctly: {e}"),
                 };
-                self.error(e.kind(), &what)
+                self.error(e.kind(), &format!("{what}. {}", self.way_around()))
             })?;
         match status_of(&head) {
             Some(200..=299) => Ok(sock),
@@ -341,10 +376,15 @@ impl Proxy {
                 let basic =
                     schemes.is_empty() || schemes.iter().any(|s| s.eq_ignore_ascii_case("basic"));
                 if !basic {
+                    let mut shown = schemes.clone();
+                    if shown.len() > 3 {
+                        shown.truncate(3);
+                        shown.push("…".to_string());
+                    }
                     format!(
                         "asks for a kind of sign-in that authproxy doesn't support ({}; only Basic is). Ask your \
                          network team for a proxy that accepts Basic, or for direct access to {target}.",
-                        schemes.join(", ")
+                        shown.join(", ")
                     )
                 } else if self.auth.is_some() {
                     format!(
@@ -361,9 +401,23 @@ impl Proxy {
                     )
                 }
             }
-            Some(403) => format!("doesn't allow {target}. Ask your network team to allow it."),
-            Some(status) => format!("answered HTTP {status} when asked to connect to {target}."),
-            None => "did not answer like an HTTP proxy. Check its address and port.".to_string(),
+            Some(403) => format!(
+                "doesn't allow {target}. {} Otherwise ask your network team to allow it.",
+                self.way_around()
+            ),
+            // It works, but didn't get through to the host this time.
+            Some(status @ (502..=504)) => {
+                let what = format!("answered HTTP {status} when asked to connect to {target}.");
+                return io::Error::new(io::ErrorKind::ConnectionRefused, self.message(&what));
+            }
+            Some(status) => format!(
+                "answered HTTP {status} when asked to connect to {target}. {}",
+                self.way_around()
+            ),
+            None => format!(
+                "did not answer like an HTTP proxy. Check its address and port. {}",
+                self.way_around()
+            ),
         };
         self.error(io::ErrorKind::ConnectionRefused, &what)
     }
@@ -401,6 +455,7 @@ fn status_of(head: &str) -> Option<u16> {
 }
 
 /// The schemes of `Proxy-Authenticate`: one per header, or several split by commas (as are the parameters of each).
+/// Only the characters of a name, so that nothing else of the answer reaches the terminal.
 fn offered_schemes(head: &str) -> Vec<String> {
     head.lines()
         .skip(1)
@@ -409,7 +464,15 @@ fn offered_schemes(head: &str) -> Vec<String> {
         .flat_map(|(_, value)| value.split(','))
         .filter_map(|part| part.split_whitespace().next())
         .filter(|word| !word.contains(['=', '"']))
-        .map(|word| sanitize(word).chars().take(40).collect())
+        .map(|word| {
+            let plain = |c: &char| c.is_ascii_alphanumeric() || "-_.".contains(*c);
+            let name: String = word.chars().filter(plain).take(40).collect();
+            if name.is_empty() {
+                "unknown".to_string()
+            } else {
+                name
+            }
+        })
         .collect()
 }
 
@@ -662,20 +725,90 @@ mod tests {
         for credentials in [false, true] {
             let e = refused(
                 credentials,
-                b"HTTP/1.1 407 No\r\nproxy-authenticate: NT\x1b[31mLM\r\n\r\n",
+                b"HTTP/1.1 407 No\r\nproxy-authenticate: NT\x1b[31m\xe2\x80\xaeLM\r\n\r\n",
             );
             assert!(
-                e.contains("doesn't support (NT[31mLM; only Basic is)"),
+                e.contains("doesn't support (NT31mLM; only Basic is)"),
                 "{e}"
             );
         }
     }
 
     #[test]
+    fn a_long_list_of_schemes_is_cut() {
+        let e = refused(
+            false,
+            b"HTTP/1.1 407 No\r\nProxy-Authenticate: A, B, C, D, E\r\n\r\n",
+        );
+        assert!(e.contains("(A, B, C, …; only Basic is)"), "{e}");
+    }
+
+    #[test]
+    fn who_needs_no_proxy_is_told_the_way_around() {
+        let around =
+            "unset HTTPS_PROXY, or add authproxy.app,github.com,githubusercontent.com to NO_PROXY";
+        for (answer, told) in [
+            (&b"HTTP/1.1 403 No\r\n\r\n"[..], true),
+            (b"HTTP/1.1 400 No\r\n\r\n", true),
+            (b"hello\r\n\r\n", true),
+            (b"", true),
+            // The proxy works. Its password is the problem, or the host behind it.
+            (b"HTTP/1.1 407 No\r\n\r\n", false),
+            (b"HTTP/1.1 502 No\r\n\r\n", false),
+        ] {
+            let e = refused(false, answer);
+            assert_eq!(e.contains(around), told, "{e}");
+        }
+        let settings = settings_of(&[("HTTPS_PROXY", "p:1")]);
+        let e = settings
+            .open("a.example", 443, Duration::from_secs(1), &|_, _| {
+                Err(io::Error::other("timed out"))
+            })
+            .unwrap_err();
+        assert!(is_proxy_failure(&e));
+        assert!(
+            e.to_string()
+                .contains("can't be reached: timed out. If this computer"),
+            "{e}"
+        );
+        // The hosts named there are enough.
+        for host in [
+            "dash.authproxy.app",
+            "github.com",
+            "release-assets.githubusercontent.com",
+        ] {
+            assert!(excluded(OUR_HOSTS, host, 443), "{host}");
+        }
+    }
+
+    #[test]
+    fn only_a_failure_of_the_proxy_itself_is_one() {
+        for (status, proxy) in [
+            (403, true),
+            (407, true),
+            (500, true),
+            (502, false),
+            (503, false),
+            (504, false),
+        ] {
+            let settings = settings_of(&[("HTTPS_PROXY", "p:1")]);
+            let Setting::Use(p) = &settings.proxy else {
+                panic!()
+            };
+            assert_eq!(
+                is_proxy_failure(&p.refusal(Some(status), "", "a:443")),
+                proxy,
+                "{status}"
+            );
+        }
+        assert!(!is_proxy_failure(&io::Error::other("x")));
+    }
+
+    #[test]
     fn other_answers() {
         let e = refused(true, b"HTTP/1.1 403 No\r\n\r\n");
         assert!(
-            e.contains("Ask your network team to allow it") && e.contains("a.example:443"),
+            e.contains("ask your network team to allow it") && e.contains("a.example:443"),
             "{e}"
         );
         let e = refused(false, b"HTTP/1.1 503 \x1b[31m\r\n\r\n");

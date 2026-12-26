@@ -19,7 +19,12 @@ fn main() {
         std::process::exit(tunnel::run(&argv[1..], &err));
     }
 
-    if let Some(warning) = authproxy::proxy::settings().warning() {
+    // Not for what never connects. What follows `--` belongs to another program.
+    let mut own = argv.iter().take_while(|a| *a != "--");
+    let offline = argv.is_empty()
+        || matches!(argv[0].as_str(), "help" | "version")
+        || own.any(|a| matches!(a.as_str(), "--help" | "-h" | "--version" | "-v"));
+    if let Some(warning) = authproxy::proxy::settings().warning().filter(|_| !offline) {
         eprintln!("{warning}");
     }
 

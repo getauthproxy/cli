@@ -180,6 +180,11 @@ fn a_setting_that_cannot_be_used_is_said_twice_and_never_shown() {
     );
     let error = lines.last().unwrap();
     assert!(error.starts_with("error: "), "{out:?}");
+    // Nothing is said where nothing connects.
+    for args in [&["--version"][..], &["-v"], &["share", "--help"], &["help"]] {
+        let quiet = server.run_as("authproxy.test", args, &dir, &env);
+        assert!(!quiet.stderr.contains("ALL_PROXY"), "{args:?}: {quiet:?}");
+    }
     assert!(
         error.ends_with("(ALL_PROXY is set but was ignored: only http:// proxies are supported)"),
         "{out:?}"
