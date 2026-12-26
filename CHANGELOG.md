@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/getauthproxy/cli/compare/v0.8.0...v0.9.0) - 2026-12-26
+
+### Added
+
+- `authproxy share --mcp` shares an MCP server that runs on your computer, at an `https` address with a sign-in ([#24](https://github.com/getauthproxy/cli/pull/24)):
+  `authproxy share --mcp -- npx -y some-mcp-server` for a program that speaks stdio, `authproxy share 3000 --mcp` for a server that speaks HTTP. Only you can use it until
+  you add people with `--allow`. **Whoever you add can use all its tools, with your rights and your files**: give a file server one folder, never your home directory.
+  It needs `authproxy-connector` 0.6.0 or later; `authproxy update` updates both. Tried with Claude Code on Linux.
+
+### Changed
+
+- `authproxy share list` prints the full address of a shared MCP server, with `/mcp`.
+- `authproxy share stop` says that the URL can take a minute to answer "not found". Nobody can use the share in the meantime.
+
 ## [0.8.0](https://github.com/getauthproxy/cli/compare/v0.7.0...v0.8.0) - 2026-12-25
 
 ### Breaking
