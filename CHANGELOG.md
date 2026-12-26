@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/getauthproxy/cli/compare/v0.9.0...v0.10.0) - 2026-12-26
+
+### Added
+
+- use the HTTP proxy named by HTTPS_PROXY or ALL_PROXY, except for NO_PROXY hosts ([#23](https://github.com/getauthproxy/cli/pull/23))
+
+### Fixed
+
+- refuse a word that belongs to no flag instead of dropping it ([#33](https://github.com/getauthproxy/cli/pull/33))
+
 ## [0.9.0](https://github.com/getauthproxy/cli/compare/v0.8.0...v0.9.0) - 2026-12-26
 
 ### Added
