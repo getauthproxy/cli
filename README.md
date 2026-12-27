@@ -388,8 +388,8 @@ The session lives in `~/.config/authproxy/credentials.json` (`$XDG_CONFIG_HOME` 
 in the same file (format version 2; the default profile stays where version 1 put it), and
 `credentials.lock` next to it serializes refreshes. Other tools should call
 `authproxy auth print-access-token` rather than read the file: its format is not a public interface. The last
-manifest is cached next to it (`manifest-prod.json`): commands reuse it for five minutes, and help
-falls back to it when you are signed out or offline. `update-notice.json` remembers when the update notice was last shown.
+manifest is cached next to it (`manifest-prod.json`): commands reuse it for five minutes (a command it
+doesn't know makes the CLI read the list again), and help falls back to it when you are signed out or offline. `update-notice.json` remembers when the update notice was last shown.
 
 ## Security
 
