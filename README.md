@@ -293,7 +293,7 @@ already exists with another type is refused, never changed.
 With a program after `--`, the connector starts one per MCP session and stops it with the connector. The program
 comes from your command line only and isn't sent to AuthProxy. It gets your environment, without the `AUTHPROXY_*`
 variables, and can't see who is calling. Limit what it can do with its own options (a directory, read-only…). How
-sessions, crashes and limits work is in the
+sessions, crashes and limits work, and `--mcp-new` for apps that speak only MCP 2026-07-28, is in the
 [connector's README](https://github.com/getauthproxy/connector#--mcp-an-mcp-server-that-speaks-stdio). An older
 connector is refused before anything is created: `authproxy update` updates both.
 

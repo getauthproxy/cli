@@ -30,8 +30,8 @@ use std::path::{Path, PathBuf};
 pub trait ProcessHost {
     /// The connector program, from absolute `PATH` entries.
     fn find_connector(&self) -> Option<PathBuf>;
-    /// Whether this connector knows `--mcp` (its help says so). An older one doesn't.
-    fn connector_knows_mcp(&self, program: &Path) -> bool;
+    /// Whether this connector knows an option (its help says so). An older one may not.
+    fn connector_knows(&self, program: &Path, option: &str) -> bool;
     /// Hand this process over to the connector (Unix `exec`; Windows: run it and return its exit code), as
     /// `authproxy tunnel` does. Used when nothing has to run after the connector: signals are then the connector's own.
     fn exec(&self, program: &Path, args: &[String]) -> i32;
@@ -75,6 +75,7 @@ const SHARE_FLAGS: &[&str] = &[
     "to",
     "rm",
     "mcp",
+    "mcp-new",
     // Handed to the connector: with `--mcp`, what follows `--` is the program.
     "quiet",
     "takeover",
@@ -110,7 +111,8 @@ pub fn run(
     let head: Vec<String> = head
         .iter()
         .map(|a| match a.as_str() {
-            "--rm" | "--reset-allow" | "--open" | "--mcp" | "--quiet" | "--takeover" => {
+            "--rm" | "--reset-allow" | "--open" | "--mcp" | "--mcp-new" | "--quiet"
+            | "--takeover" => {
                 format!("{a}=true")
             }
             "--no-open" => "--open=false".to_string(),
@@ -407,7 +409,7 @@ fn cmd_share(
     d: &ShareDeps,
 ) -> Result<i32, AppError> {
     let to = args::flag_value(flags, "to", None);
-    let mut options: Vec<String> = ["quiet", "takeover"]
+    let mut options: Vec<String> = ["mcp-new", "quiet", "takeover"]
         .iter()
         .filter(|f| args::has_flag(flags, f))
         .map(|f| format!("--{f}"))
@@ -430,6 +432,14 @@ fn cmd_share(
             What::App(target)
         }
     };
+    let new = args::has_flag(flags, "mcp-new");
+    if new && !matches!(what, What::McpProgram(_)) {
+        return Err(AppError::Usage(
+            "--mcp-new goes with --mcp and a program: authproxy share --mcp --mcp-new -- <program>. A server that speaks HTTP decides \
+             itself which versions of MCP it serves."
+                .into(),
+        ));
+    }
     if pos.len() > 1 {
         return Err(AppError::Usage(format!(
             "unexpected argument `{}` (connector options go after `--`)",
@@ -442,11 +452,11 @@ fn cmd_share(
     let connector = d.host.find_connector();
     // Before anything is created: an older connector can't serve it.
     if let (true, Some(c)) = (what.is_mcp(), &connector) {
-        if !d.host.connector_knows_mcp(c) {
-            return Err(AppError::Generic(
-                "Your connector is too old for --mcp. Run `authproxy update`, which updates it too, then try again."
-                    .into(),
-            ));
+        let option = if new { "--mcp-new" } else { "--mcp" };
+        if !d.host.connector_knows(c, option) {
+            return Err(AppError::Generic(format!(
+                "Your connector is too old for {option}. Run `authproxy update`, which updates it too, then try again."
+            )));
         }
     }
     let org = pick_org(env, flags, bearer, http, d)?;
@@ -1045,13 +1055,13 @@ impl ProcessHost for SystemHost {
         )
     }
 
-    fn connector_knows_mcp(&self, program: &Path) -> bool {
+    fn connector_knows(&self, program: &Path, option: &str) -> bool {
         std::process::Command::new(program)
             .arg("help")
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output()
-            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--mcp"))
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(option))
     }
 
     fn exec(&self, program: &Path, args: &[String]) -> i32 {

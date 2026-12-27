@@ -108,7 +108,9 @@ pub const BUILTINS: &[Builtin] = &[
                --to <url>       Another local target, e.g. https://localhost:8443.\n  \
                --rm             On exit, delete the site (owners, admins) or turn it off (members).\n  \
                --no-open        Don't offer to open the browser.\n  \
-               --quiet, --takeover   Passed to the connector.\n\n\
+               --quiet, --takeover   Passed to the connector.\n  \
+               --mcp-new        With --mcp and a program: also serve apps that speak only MCP 2026-07-28. All your\n                   \
+               conversations in one app then share a program, instead of one each.\n\n\
                authproxy share list         Your shares in the organization.\n\
                authproxy share stop <name>  Turn a share off (nothing is deleted).\n\
                authproxy share rm <name>    Delete it (owners and admins).",
