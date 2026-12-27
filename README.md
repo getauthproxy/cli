@@ -480,7 +480,7 @@ Nobody tags by hand.
 3. Merging the release pull request tags `vX.Y.Z` and creates a draft GitHub release with the
    changelog. The same workflow builds the five binaries from the tag, writes `SHA256SUMS`,
    attests build provenance for every file, attaches them with the installers, and publishes the
-   release.
+   release once CI's macOS installer check has passed on that commit (if it hasn't: CONTRIBUTING.md).
 
 Every pull request also runs the full release build as a dry run, so a release can't fail on a
 build problem that CI didn't see. The macOS legs of that dry run (and the macOS tests) are best
