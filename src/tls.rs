@@ -395,13 +395,12 @@ mod tests {
     #[test]
     fn a_dead_first_address_does_not_stop_the_connection() {
         let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        // Bound, then closed: nothing listens there any more.
-        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // A connection's own end: its port is taken while `dead` lives, so nobody else gets it, and nothing listens there.
+        let dead = TcpStream::connect(live.local_addr().unwrap()).unwrap();
         let (live_port, dead_port) = (
             live.local_addr().unwrap().port(),
             dead.local_addr().unwrap().port(),
         );
-        drop(dead);
         let sock = connect_any(
             &addrs(&[dead_port, live_port]),
             CONNECT_TIMEOUT,
@@ -410,6 +409,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(sock.peer_addr().unwrap().port(), live_port);
+        drop(dead);
     }
 
     #[test]
