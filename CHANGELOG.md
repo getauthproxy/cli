@@ -11,15 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- share --mcp-new serves apps that speak only MCP 2026-07-28 ([#35](https://github.com/getauthproxy/cli/pull/35))
+- `authproxy share --mcp --mcp-new -- <program>` lets in apps that speak only MCP 2026-07-28 ([#35](https://github.com/getauthproxy/cli/pull/35)). All your conversations in one
+  app then share a copy of the program, and what it remembers; two people never do. Without `--mcp-new` nothing changes. It needs `authproxy-connector` 0.7.0 or later;
+  `authproxy update` updates both.
 
 ### Fixed
 
-- read the command list again when a command is unknown ([#37](https://github.com/getauthproxy/cli/pull/37))
-
-### Other
-
-- publish a release only once the macOS installer check has passed ([#34](https://github.com/getauthproxy/cli/pull/34))
+- A command that AuthProxy got a moment ago works at once: when the CLI doesn't know a command, it reads the list of commands again before it answers
+  ([#37](https://github.com/getauthproxy/cli/pull/37)).
 
 ## [0.10.0](https://github.com/getauthproxy/cli/compare/v0.9.0...v0.10.0) - 2026-12-26
 
