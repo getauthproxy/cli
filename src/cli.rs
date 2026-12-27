@@ -1085,7 +1085,7 @@ mod tests {
         pub events: RefCell<Vec<&'static str>>,
         pub cwd: Option<String>,
         pub watch_fails: bool,
-        pub knows_mcp: bool,
+        pub knows: &'static str,
     }
 
     impl FakeHost {
@@ -1100,7 +1100,7 @@ mod tests {
                 events: RefCell::new(vec![]),
                 cwd: Some("myapp".into()),
                 watch_fails: false,
-                knows_mcp: true,
+                knows: "--mcp --mcp-new",
             }
         }
     }
@@ -1133,8 +1133,8 @@ mod tests {
                 code: self.exit_code,
             }))
         }
-        fn connector_knows_mcp(&self, _program: &std::path::Path) -> bool {
-            self.knows_mcp
+        fn connector_knows(&self, _program: &std::path::Path, option: &str) -> bool {
+            self.knows.contains(option)
         }
         fn exec(&self, _program: &std::path::Path, args: &[String]) -> i32 {
             self.events.borrow_mut().push("exec");
@@ -2716,11 +2716,34 @@ mod tests {
         with_temp_config_dir(|_| {
             signed_in();
             let mut c = cap();
-            c.host.knows_mcp = false;
+            c.host.knows = "";
             let argv = ["share", "--mcp", "--", "npx", "server"];
             assert_eq!(run_with(&argv, vec![], &c), 1);
             assert!(c.requests.borrow().is_empty(), "nothing was created");
             assert!(c.err.borrow().join("\n").contains("authproxy update"));
+
+            // One that knows `--mcp`, but not yet the newest version of the protocol.
+            c.host.knows = "--mcp";
+            c.err.borrow_mut().clear();
+            let newer = ["share", "--mcp", "--mcp-new", "--", "npx", "server"];
+            assert_eq!(run_with(&newer, vec![], &c), 1);
+            assert!(c.err.borrow().join("\n").contains("too old for --mcp-new"));
+            for wrong in [
+                &["share", "3000", "--mcp", "--mcp-new"][..],
+                &["share", "3000", "--mcp-new"],
+            ] {
+                assert_eq!(run_with(wrong, vec![], &c), 2, "{wrong:?}");
+            }
+            assert!(c.requests.borrow().is_empty(), "nothing was created");
+            let c = cap();
+            assert_eq!(
+                run_with(&newer, vec![one_org(), share_mcp_ok("mcp")], &c),
+                0
+            );
+            assert_eq!(
+                c.host.started.borrow()[0].join(" "),
+                "run acme/myapp-mcp --mcp --mcp-new -- npx server"
+            );
 
             let c = cap();
             let code = run_with(&argv, vec![one_org(), share_mcp_ok("web")], &c);
