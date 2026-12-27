@@ -33,6 +33,9 @@ fn has_scope(scope: &str, wanted: &str) -> bool {
     scope.split_whitespace().any(|s| s == wanted)
 }
 const MANIFEST_TTL_MS: i128 = 5 * 60_000;
+/// A command that the saved list doesn't have may be new: the list is read again if it is older than this. Below it, a
+/// mistyped command costs no request.
+const MANIFEST_RECHECK_MS: i128 = 30_000;
 
 /// Injectable side effects so the whole flow is unit-testable without network,
 /// real time, a real terminal, or real stdout/stderr.
@@ -632,6 +635,7 @@ fn cmd_dynamic(
 
     let creds = ensure_session(env, http, deps)?;
     let commands = load_manifest_commands(env, &creds.access_token, http)?;
+    let commands = commands_with(env, commands, &path, &creds.access_token, http);
 
     let command = match resolve(&commands, &path) {
         Resolved::Command(c, legacy) => {
@@ -902,7 +906,30 @@ fn load_manifest_commands(
     if let Some(cmds) = cached_commands(env, Some(MANIFEST_TTL_MS)) {
         return Ok(cmds);
     }
+    fetch_manifest_commands(env, bearer, http)
+}
 
+/// `commands`, or the list as it is now when they don't have `path`: it may be a new command. Without a network, the ones
+/// we have.
+fn commands_with(
+    env: &EnvConfig,
+    commands: Vec<Command>,
+    path: &[String],
+    bearer: &str,
+    http: &Http,
+) -> Vec<Command> {
+    let unknown = matches!(resolve(&commands, path), Resolved::Unknown(_));
+    if !unknown || cached_commands(env, Some(MANIFEST_RECHECK_MS)).is_some() {
+        return commands;
+    }
+    fetch_manifest_commands(env, bearer, http).unwrap_or(commands)
+}
+
+fn fetch_manifest_commands(
+    env: &EnvConfig,
+    bearer: &str,
+    http: &Http,
+) -> Result<Vec<Command>, AppError> {
     let (status, body) = http
         .authed_request(&config::manifest_url(env), "GET", None, bearer)
         .map_err(|e| AppError::Generic(e.to_string()))?;
@@ -1031,6 +1058,10 @@ fn cmd_help(
         return Ok(0);
     }
 
+    let commands = match session::get_valid_credentials(http, env, (deps.now_ms)()) {
+        Ok(creds) => commands_with(env, commands, path, &creds.access_token, http),
+        Err(_) => commands,
+    };
     match resolve(&commands, path) {
         Resolved::Command(c, legacy) => {
             if legacy {
@@ -2171,6 +2202,101 @@ mod tests {
                 .contains("authproxy sites (4 commands)"));
             assert!(c.prompts.borrow().is_empty());
         });
+    }
+
+    /// The saved list, `age_ms` old and without `orgs list`; signed in.
+    fn older_list(age_ms: i128) {
+        let env = config::resolve_env(false, None).unwrap();
+        let old = sample_manifest_str().replace("orgs_list", "teams_list");
+        let list = Json::Obj(vec![
+            (
+                "fetchedAt".into(),
+                num_from_i64((crate::clock_now_ms() - age_ms) as i64),
+            ),
+            ("doc".into(), json::parse(&old).unwrap()),
+        ]);
+        store::save_credentials(&env.name, store::DEFAULT_PROFILE, &future_creds()).unwrap();
+        store::write_private_file(&manifest_cache_path(&env), &list.to_compact()).unwrap();
+    }
+
+    fn lists_read(c: &Captured) -> usize {
+        let requests = c.requests.borrow();
+        let list = |r: &&HttpRequest| r.url.ends_with("/api/_manifest");
+        requests.iter().filter(list).count()
+    }
+
+    #[test]
+    fn a_command_newer_than_the_saved_list_is_found() {
+        let _g = env_lock();
+        for argv in [&["orgs", "list"][..], &["orgs", "list", "help"], &["orgs"]] {
+            with_temp_config_dir(|_| {
+                older_list(60_000);
+                let c = cap();
+                let orgs = (
+                    "GET https://dash.authproxy.app/api/orgs",
+                    200,
+                    r#"{"orgs":[{"slug":"acme"}]}"#.to_string(),
+                );
+                let code = run_with(argv, vec![manifest_route(), orgs], &c);
+                assert_eq!(code, 0, "{argv:?}: {:?}", c.err.borrow());
+                assert_eq!(lists_read(&c), 1);
+                assert!(c.err.borrow().is_empty(), "{:?}", c.err.borrow());
+            });
+        }
+    }
+
+    #[test]
+    fn a_mistyped_command_reads_the_list_again_at_most_once() {
+        let _g = env_lock();
+        with_temp_config_dir(|_| {
+            older_list(60_000);
+            let c = cap();
+            for _ in 0..3 {
+                for argv in [&["sites", "lisst"][..], &["sites", "lisst", "help"]] {
+                    assert_eq!(run_with(argv, vec![manifest_route()], &c), 2);
+                }
+            }
+            assert_eq!(lists_read(&c), 1);
+            let said = c.err.borrow().join("\n");
+            assert_eq!(
+                said.matches("Did you mean `authproxy sites list`?").count(),
+                6
+            );
+        });
+        // A list that was just read isn't asked for again.
+        with_temp_config_dir(|_| {
+            older_list(5_000);
+            let c = cap();
+            assert_eq!(run_with(&["sites", "lisst"], vec![manifest_route()], &c), 2);
+            assert_eq!(lists_read(&c), 0);
+        });
+    }
+
+    #[test]
+    fn an_unknown_command_without_a_network_answers_from_the_saved_list() {
+        let _g = env_lock();
+        for routes in [
+            vec![],
+            vec![(
+                "GET https://dash.authproxy.app/api/_manifest",
+                503,
+                "{}".to_string(),
+            )],
+        ] {
+            with_temp_config_dir(|_| {
+                older_list(60_000);
+                let c = cap();
+                assert_eq!(run_with(&["sites", "lisst"], routes.clone(), &c), 2);
+                assert_eq!(
+                    *c.err.borrow(),
+                    [
+                        "error: unknown command `authproxy sites lisst`.",
+                        "Did you mean `authproxy sites list`?",
+                        "Run `authproxy sites help` to see its commands.",
+                    ]
+                );
+            });
+        }
     }
 
     #[test]
